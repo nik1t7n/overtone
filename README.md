@@ -145,6 +145,7 @@ Runs the full zero-dependency JavaScript test suite (`tests/*.mjs`: SF2 parser, 
 
 - [docs/architecture.md](docs/architecture.md) - Sync measurements, Song IR compaction, and three-stage neural production design
 - [docs/backends.md](docs/backends.md) - Step-by-step setup for Tiers 0-4 and two-machine remote streaming
+- [CONTRIBUTING.md](CONTRIBUTING.md) - Local dev setup, test checks, and Conventional Commits guide
 
 ```text
 web/       Zero-build browser studio (index.html, studio/*.js, app.css, fonts/)
