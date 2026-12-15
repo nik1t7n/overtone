@@ -16,6 +16,9 @@ const OPEN_KEY = "studio.assistant.open";
 const ICON = {
   send: '<svg viewBox="0 0 20 20" width="16" height="16"><path d="M10 15.5V4.5M5 9.5l5-5 5 5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   stop: '<svg viewBox="0 0 20 20" width="14" height="14"><rect x="5" y="5" width="10" height="10" rx="1.5" fill="currentColor"/></svg>',
+  chev: '<svg class="as-chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 4.2 10 8l-4 3.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  check: '<svg class="as-chk" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M3.5 8.4 6.6 11.4 12.6 4.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  fail: '<svg class="as-chk fail" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M4.8 4.8 11.2 11.2M11.2 4.8 4.8 11.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
 };
 
 // hooks: context(), song() (the Vibe Song IR), catalog(), applyPatch(patch), actions{name: fn(args) -> label},
@@ -73,9 +76,55 @@ export function createAssistant(hooks) {
     const live = Boolean(m.phase);
     const skill = m.traces.find((t) => t.kind === "skill");
     const label = live ? m.traces[m.traces.length - 1].step : `${skill?.name || "Producer"} · ${m.traces.length} ${m.traces.length === 1 ? "step" : "steps"}`;
-    const sum = el("summary", live ? "live" : "", label);
+    const sum = el("summary", live ? "live" : "");
+    sum.insertAdjacentHTML("beforeend", ICON.chev);
+    sum.append(el("span", "as-trace-label", label));
     const list = el("div", "as-steps");
     for (const t of m.traces) { const row = el("div", "as-step"); row.append(el("i", "", "✓"), el("span", "", t.step)); list.append(row); }
+    d.append(sum, list);
+    return d;
+  }
+
+  // Nornwave-style collapsible changes footer: one calm single line by default, expands into a quiet left-ruled list.
+  function changesEl(m) {
+    const pills = m.pills || [];
+    const failed = pills.filter((p) => !p.ok).length;
+    const makeVer = () => {
+      if (!m.v) return null;
+      const v = btn("as-ver-tag", m.v, (e) => { e.preventDefault(); e.stopPropagation(); hooks.checkout(m.v); });
+      v.title = `Open ${m.v} in Vibe`;
+      return v;
+    };
+    if (!pills.length) {
+      const bar = el("div", "as-chg-single");
+      const v = makeVer(); if (v) bar.append(v);
+      return bar;
+    }
+    if (pills.length === 1) {
+      const p = pills[0];
+      const bar = el("div", `as-chg-single${p.ok ? "" : " has-fail"}`);
+      bar.insertAdjacentHTML("beforeend", p.ok ? ICON.check : ICON.fail);
+      bar.append(el("span", "as-chg-text", p.text));
+      const v = makeVer(); if (v) bar.append(v);
+      return bar;
+    }
+    const d = el("details", `as-changes${failed ? " has-fail" : ""}`);
+    if (m.changesOpen) d.open = true;
+    d.ontoggle = () => { m.changesOpen = d.open; };
+    const sum = el("summary", "as-chg-sum");
+    sum.insertAdjacentHTML("beforeend", failed ? ICON.fail : ICON.check);
+    const title = failed ? `${pills.length} changes · ${failed} failed` : `${pills.length} changes`;
+    sum.append(el("span", "as-chg-title", title));
+    sum.insertAdjacentHTML("beforeend", ICON.chev);
+    const v = makeVer();
+    if (v) { sum.append(el("span", "grow"), v); }
+    const list = el("div", "as-chg-list");
+    for (const p of pills) {
+      const row = el("div", `as-chg-item${p.ok ? "" : " fail"}`);
+      row.insertAdjacentHTML("beforeend", p.ok ? ICON.check : ICON.fail);
+      row.append(el("span", "", p.text));
+      list.append(row);
+    }
     d.append(sum, list);
     return d;
   }
@@ -105,12 +154,7 @@ export function createAssistant(hooks) {
     else if (text) { const t = el("div", "as-text md"); t.append(renderMarkdown(text, { partial: Boolean(m.phase) })); wrap.append(t); }
     if (m.role !== "user") {
       if (m.phase === "thinking" && !text) wrap.append(el("div", "as-dots", ""));
-      if (m.pills?.length || m.v) {
-        const row = el("div", "as-pills");
-        for (const p of m.pills || []) row.append(el("span", `as-pill${p.ok ? "" : " fail"}`, `${p.ok ? "✓" : "✕"} ${p.text}`));
-        if (m.v) { const v = btn("as-pill as-ver", m.v, () => hooks.checkout(m.v)); v.title = `Open ${m.v} in Vibe`; row.append(v); }
-        wrap.append(row);
-      }
+      if (m.pills?.length || m.v) wrap.append(changesEl(m));
       if (m.error) wrap.append(el("div", "as-error", m.error));
     }
     return wrap;
