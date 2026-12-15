@@ -699,16 +699,16 @@ input[type="range"].vb-vol::-moz-range-thumb { width: 10px; height: 10px; border
 .center.mode-cover .vb-arrange { display: none; }
 .center.mode-piano .dsp-strip, .center.mode-cover .dsp-strip { display: none; }
 
-.vv-inner { max-width: 900px; min-height: 100%; margin: 0 auto; padding: 44px 32px 56px; display: flex; flex-direction: column; justify-content: center; gap: 24px; }
-.vv-head { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.vv-head .grow { flex: 1; }
-input.vv-title { field-sizing: content; width: auto; min-width: 4ch; max-width: 100%; flex: 0 1 auto; border: 0; border-radius: 6px; padding: 2px 4px; margin-left: -4px; background: none; font-family: var(--mark); font-size: 26px; font-weight: 700; letter-spacing: -0.03em; line-height: 1.2; text-overflow: ellipsis; }
+.vv-inner { max-width: 900px; min-height: 100%; margin: 0 auto; padding: 44px 32px 56px; display: flex; flex-direction: column; justify-content: center; gap: 20px; }
+.vv-head { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 36px; }
+.vv-head .grow { flex: 1; min-width: 8px; }
+input.vv-title { field-sizing: content; width: auto; min-width: 4ch; max-width: 100%; flex: 0 1 auto; height: 36px; border: 0; border-radius: 8px; padding: 0 6px; margin-left: -6px; background: none; font-family: var(--font); font-size: 24px; font-weight: 680; letter-spacing: -0.02em; line-height: 36px; text-overflow: ellipsis; transition: background .12s; }
 input.vv-title:hover { background: var(--fill); }
 input.vv-title:focus { border: 0; background: var(--fill); }
-.vv-meta { border: 0; background: none; padding: 4px 6px; border-radius: 6px; font-size: 13px; color: var(--text3); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
-.vv-meta:hover { color: var(--ink); background: var(--fill); }
-.vv-starters { flex: none; height: 30px; font-size: 12.5px; color: var(--text2); border-color: transparent; background: none; }
-.vv-starters:hover:not(:disabled) { color: var(--ink); background: var(--fill); border-color: transparent; }
+.vv-meta { height: 28px; padding: 0 10px; border: 1px solid var(--line-soft); border-radius: 999px; background: var(--surface); display: inline-flex; align-items: center; font-size: 12.5px; font-weight: 500; color: var(--text2); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; transition: border-color .12s, color .12s, background .12s; }
+.vv-meta:hover { border-color: var(--text3); color: var(--ink); background: var(--fill); }
+.vv-starters { flex: none; height: 28px; padding: 0 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); font-size: 12.5px; font-weight: 550; color: var(--text2); transition: border-color .12s, color .12s, background .12s; }
+.vv-starters:hover:not(:disabled) { border-color: var(--text3); color: var(--ink); background: var(--fill); }
 
 .vv-stage { position: relative; height: 252px; border-radius: 14px; background: var(--paper); border: 1px solid var(--line-soft); overflow: hidden; display: flex; flex-direction: column; user-select: none; transition: border-color .25s ease; }
 .vv-stage::after { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px; background: linear-gradient(90deg, transparent 0%, var(--layer-1) 50%, transparent 100%); background-size: 45% 100%; background-repeat: no-repeat; opacity: 0; pointer-events: none; transition: opacity .22s ease; }
@@ -914,7 +914,7 @@ input.vv-title:focus { border: 0; background: var(--fill); }
 .fx-reset { border: 0; background: none; color: var(--text3); font-size: 11.5px; font-weight: 550; padding: 2px 6px; border-radius: 5px; }
 .fx-reset:hover { background: var(--fill); color: var(--ink); }
 .fx-inst-wrap { position: relative; display: flex; align-items: center; }
-.fx-inst { width: 100%; height: 34px; padding: 0 32px 0 11px; font-size: 13px; font-weight: 550; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; color: var(--ink); box-shadow: 0 1px 2px rgba(0, 0, 0, .05); cursor: pointer; appearance: none; transition: border-color .12s, background .12s, box-shadow .12s; }
+.fx-inst { width: 100%; height: 34px; padding: 0 32px 0 11px; font-size: 13px; font-weight: 550; background: var(--surface); background-image: none; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); box-shadow: 0 1px 2px rgba(0, 0, 0, .05); cursor: pointer; appearance: none; transition: border-color .12s, background .12s, box-shadow .12s; }
 .fx-inst:hover { border-color: var(--text3); background: var(--fill); }
 .fx-inst:focus-visible { outline: none; border-color: var(--layer-1); box-shadow: 0 0 0 2px color-mix(in srgb, var(--layer-1) 18%, transparent); }
 .fx-inst-chev { position: absolute; right: 10px; color: var(--text3); pointer-events: none; transition: color .12s; }
