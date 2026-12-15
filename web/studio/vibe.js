@@ -735,7 +735,9 @@ export function createVibe(hooks) {
 
   function roundRect(x, a, b, w, h, r) { x.beginPath(); x.roundRect ? x.roundRect(a, b, w, h, r) : x.rect(a, b, w, h); }
 
+  let scrubBeat = null; // non-null while dragging the Energy Wave playhead so rAF ticks never fight the pointer
   function drawPlayhead(beat) {
+    if (scrubBeat != null) return;
     const bpb = meterBeats(ir.meter), bar = Math.floor(beat / bpb) + 1, inBar = Math.floor(beat % bpb) + 1;
     $("vb-pos").textContent = `Bar ${bar}.${inBar}`;
     const tm = $("vb-time");
@@ -867,8 +869,14 @@ export function createVibe(hooks) {
       svg.append(g);
     });
     const ph = svgEl("line", { id: "vv-ph", x1: 0, x2: 0, y1: 0, y2: h, stroke: "var(--amber)", "stroke-width": "2", "stroke-linecap": "round" });
-    svg.append(ph);
-    waveTick(engine.pos, true);
+    const phCap = svgEl("polygon", { id: "vv-ph-cap", points: "-5,0 5,0 0,7", fill: "var(--amber)" });
+    const phTagG = svgEl("g", { id: "vv-ph-tag", opacity: "0" });
+    phTagG.append(
+      svgEl("rect", { x: -22, y: 10, width: 44, height: 20, rx: 6, fill: "var(--ink)" }),
+      svgEl("text", { id: "vv-ph-txt", x: 0, y: 24, "text-anchor": "middle", fill: "var(--on-ink)", "font-size": "11", "font-weight": "600", "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace" }),
+    );
+    svg.append(ph, phCap, phTagG);
+    waveTick(scrubBeat ?? engine.pos, true);
     renderSections(cur);
   }
 
@@ -879,7 +887,11 @@ export function createVibe(hooks) {
       const b = btn(`vv-sec${i === cur ? " on" : ""}`, "");
       b.style.width = `${((s.end - s.start) / L) * 100}%`;
       b.append(el("span", "vv-sec-name", s.name), el("span", "vv-sec-e", String(secEnergy(s))));
-      b.onclick = () => { engine.seek(s.start); drawPlayhead(s.start); };
+      b.onclick = () => {
+        engine.seek(s.start);
+        if (!engine.playing) { engine.play(s.start); renderTransport(); }
+        drawPlayhead(s.start);
+      };
       host.append(b);
     });
     activeSec = cur;
@@ -889,30 +901,65 @@ export function createVibe(hooks) {
   function waveTick(beat, force = false) {
     const ph = document.getElementById("vv-ph"), svg = $("vv-wave");
     if (!ph || !svg.clientWidth) return;
-    const L = timelineBeats(ir) || 1, x = (beat / L) * svg.clientWidth;
+    const w = svg.clientWidth, L = timelineBeats(ir) || 1, x = Math.max(0, Math.min(w, (beat / L) * w));
+    const show = engine.playing || beat > 0 || scrubBeat != null;
     ph.setAttribute("x1", x.toFixed(1)); ph.setAttribute("x2", x.toFixed(1));
-    ph.style.opacity = engine.playing || beat > 0 ? "1" : "0";
+    ph.style.opacity = show ? "1" : "0";
+    const cap = document.getElementById("vv-ph-cap");
+    if (cap) { cap.setAttribute("transform", `translate(${x.toFixed(1)},0)`); cap.style.opacity = show ? "1" : "0"; }
+    const tag = document.getElementById("vv-ph-tag");
+    if (tag) {
+      const tx = Math.max(26, Math.min(w - 26, x));
+      tag.setAttribute("transform", `translate(${tx.toFixed(1)},0)`);
+      tag.setAttribute("opacity", scrubBeat != null ? "1" : "0");
+      if (scrubBeat != null) {
+        const txt = document.getElementById("vv-ph-txt");
+        if (txt) txt.textContent = fmt((beat * 60) / (ir.bpm || 120));
+      }
+    }
     if (force) return;
     const cur = sectionSpans(ir).findIndex((s) => beat >= s.start && beat < s.end);
     if (cur !== activeSec && !energyLive) renderWave();
   }
 
-  // Drag a handle up or down: the curve and the wave follow live; release commits set_section_energy. Anywhere else
-  // on the wave seeks.
+  // Drag a handle up or down: the curve and the wave follow live; release commits set_section_energy.
+  // Drag anywhere else left/right to scrub the playhead smoothly; releasing plays right from that spot.
   function bindWave() {
     const svg = $("vv-wave");
     let drag = null;
     const local = (e) => { const r = svg.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+    const beatAtX = (x) => clamp01(x / Math.max(1, svg.clientWidth)) * (timelineBeats(ir) || 1);
+    const nearPlayhead = (x) => {
+      const w = svg.clientWidth, L = timelineBeats(ir) || 1;
+      if (!w || (!engine.playing && !(engine.pos > 0))) return false;
+      const phX = (engine.pos / L) * w;
+      return Math.abs(x - phX) <= 10;
+    };
     const nearHandle = (p) => {
       const m = waveModel();
       let best = null, bestD = 24;
       for (const q of m.pts) { const dx = Math.abs(q.x - p.x), dy = Math.abs(m.eY(q.e) - p.y); if (dx < 22 && dy < 30 && dx + dy * 0.5 < bestD) { best = q; bestD = dx + dy * 0.5; } }
       return best ? { q: best, m } : null;
     };
+    const updateScrubVisuals = (beat) => {
+      scrubBeat = beat;
+      waveTick(beat, true);
+      const bpb = meterBeats(ir.meter), bar = Math.floor(beat / bpb) + 1, inBar = Math.floor(beat % bpb) + 1;
+      $("vb-pos").textContent = `Bar ${bar}.${inBar}`;
+      const tm = $("vb-time");
+      if (tm && ir.layers.length) tm.textContent = fmt((beat * 60) / (ir.bpm || 120));
+      const spans = sectionSpans(ir);
+      const cur = spans.findIndex((s) => beat >= s.start && beat < s.end);
+      if (cur !== activeSec) {
+        activeSec = cur;
+        const btns = $("vv-secs")?.children || [];
+        for (let i = 0; i < btns.length; i++) btns[i].classList.toggle("on", i === cur);
+      }
+    };
     const redraw = () => { if (waveFrame) return; waveFrame = requestAnimationFrame(() => { waveFrame = 0; renderWave(); }); };
     svg.addEventListener("pointerdown", (e) => {
       if (e.button !== 0 || !ir.layers.length) return;
-      const p = local(e), hit = nearHandle(p);
+      const p = local(e), hit = nearPlayhead(p.x) ? null : nearHandle(p);
       svg.setPointerCapture(e.pointerId);
       if (hit) {
         drag = { kind: "energy", id: hit.q.s.id, name: hit.q.s.name, from: hit.q.s.energy };
@@ -920,28 +967,41 @@ export function createVibe(hooks) {
         svg.classList.add("dragging");
         redraw();
       } else {
-        const L = timelineBeats(ir) || 1;
-        drag = { kind: "seek", beat: clamp01(p.x / svg.clientWidth) * L };
-        waveTick(drag.beat, true);
+        const beat = beatAtX(p.x);
+        drag = { kind: "seek", beat };
+        svg.classList.add("scrubbing");
+        updateScrubVisuals(beat);
       }
     });
     svg.addEventListener("pointermove", (e) => {
       const p = local(e);
-      if (!drag) { svg.style.cursor = ir.layers.length && nearHandle(p) ? "ns-resize" : "pointer"; return; }
+      if (!drag) {
+        svg.style.cursor = !ir.layers.length ? "default" : nearPlayhead(p.x) ? "ew-resize" : nearHandle(p) ? "ns-resize" : "pointer";
+        return;
+      }
       if (drag.kind === "energy") {
         const m = waveModel();
         const v = Math.round(clamp01((m.bot - 4 - p.y) / (m.bot - m.top - 8)) * 100);
         if (v !== energyLive.energy) { energyLive = { id: drag.id, energy: v }; redraw(); }
       } else {
-        drag.beat = clamp01(p.x / svg.clientWidth) * (timelineBeats(ir) || 1);
-        waveTick(drag.beat, true);
+        drag.beat = beatAtX(p.x);
+        updateScrubVisuals(drag.beat);
       }
     });
-    const end = () => {
+    const end = (e) => {
       const d = drag; drag = null;
       if (!d) return;
-      svg.classList.remove("dragging");
-      if (d.kind === "seek") { engine.seek(d.beat); drawPlayhead(d.beat); return; }
+      svg.classList.remove("dragging", "scrubbing");
+      if (d.kind === "seek") {
+        scrubBeat = null;
+        if (e.type === "pointercancel") { drawPlayhead(engine.pos); return; }
+        const beat = Math.max(0, Math.min(d.beat, Math.max(0, (timelineBeats(ir) || 1) - 0.05)));
+        engine.seek(beat);
+        if (!engine.playing) { engine.play(beat); renderTransport(); }
+        renderWave();
+        drawPlayhead(beat);
+        return;
+      }
       const value = energyLive?.energy;
       energyLive = null;
       if (value == null || value === d.from) { renderWave(); return; }

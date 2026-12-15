@@ -572,7 +572,9 @@ input.vv-title:focus { border: 0; background: var(--fill); }
 
 .vv-stage { position: relative; height: 252px; border-radius: 14px; background: var(--paper); border: 1px solid var(--line-soft); overflow: hidden; display: flex; flex-direction: column; user-select: none; }
 .vv-wave { flex: 1; width: 100%; min-height: 0; display: block; touch-action: none; cursor: pointer; }
-.vv-wave.dragging { cursor: ns-resize; }
+.vv-wave.dragging { cursor: ns-resize !important; }
+.vv-wave.scrubbing { cursor: ew-resize !important; }
+.vv-wave.scrubbing #vv-ph { stroke-width: 2.6; }
 .vv-wave path, .vv-wave rect { transition: opacity .2s; }
 .vv-handle { cursor: ns-resize; }
 .vv-band { opacity: .62; }
@@ -679,11 +681,29 @@ input.vv-title:focus { border: 0; background: var(--fill); }
 .as-ver-tag:hover { border-color: var(--ink); }
 @keyframes as-reveal { from { opacity: 0; transform: translateY(-2px); } }
 
-.as-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+/* Meridian-style suggestion bar: 1 quiet row at rest, smoothly unfolds full set on hover/focus */
+.as-chips {
+  display: flex; flex-wrap: wrap; align-content: flex-start; gap: 5px;
+  max-height: 28px; padding: 2px; margin: -2px; overflow: hidden;
+  transition: max-height .26s cubic-bezier(.22, 1, .36, 1), opacity .18s ease;
+  -webkit-mask-image: linear-gradient(180deg, #000 72%, rgba(0, 0, 0, .55) 100%);
+  mask-image: linear-gradient(180deg, #000 72%, rgba(0, 0, 0, .55) 100%);
+}
+.as-chips:hover, .as-chips:focus-within {
+  max-height: 112px;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
 .as-chips:empty { display: none; }
-.as-chip { height: 26px; max-width: 100%; padding: 0 10px; border-radius: 99px; border: 1px solid var(--line); background: var(--surface); font-size: 12px; color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: border-color .12s, color .12s; }
-.as-chip:hover:not(:disabled) { border-color: var(--ink); color: var(--ink); }
-.as-chip:disabled { opacity: .5; }
+.as-chip {
+  height: 24px; max-width: 100%; padding: 0 9px;
+  border-radius: 7px; border: 1px solid transparent;
+  background: var(--fill); font-size: 11.5px; font-weight: 500; color: var(--text2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  transition: background .12s, color .12s, border-color .12s;
+}
+.as-chip:hover:not(:disabled) { background: var(--fill-hover); border-color: var(--line); color: var(--ink); }
+.as-chip:disabled { opacity: .45; }
 
 /* Export format menu: fixed compact height with clean internal scroll */
 .vb-exp-menu { width: 276px; max-height: 296px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; padding: 6px; }

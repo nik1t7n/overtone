@@ -129,14 +129,29 @@ export function createAssistant(hooks) {
     return d;
   }
 
-  // Three one-tap ideas above the input: starter vibes on an empty song, next moves once it has layers.
+  // One calm row of quick prompts above the input; hovering smoothly unfolds the full set (Meridian style).
   function chipIdeas() {
     const song = hooks.song?.();
     const layers = song?.layers || [];
-    if (!layers.length) return ["Tokyo J-rock anthem with a felt piano", "Dark post-punk for a night drive", "Rainy lo-fi to study to"];
+    if (!layers.length) {
+      return [
+        "Tokyo J-rock anthem",
+        "Dark post-punk night drive",
+        "Rainy lo-fi study beat",
+        "90s stadium funk groove",
+        "Emotional piano ballad",
+      ];
+    }
     const has = (re) => layers.some((l) => re.test(`${l.role} ${l.instrument} ${l.name}`.toLowerCase()));
-    const third = !has(/bass/) ? "Add driving bass" : !has(/drum/) ? "Add a tight groove" : !has(/melody|lead/) ? "Write a catchy hook" : "Tighten the groove";
-    return ["Make chorus explode", "Warmer & intimate", third];
+    const missing = !has(/bass/) ? "Add driving bass" : !has(/drum/) ? "Add a tight groove" : !has(/melody|lead|violin|guitar/) ? "Write a soaring lead" : "Tighten the groove";
+    return [
+      "Make chorus explode",
+      "Warmer & intimate",
+      missing,
+      "Add a quiet bridge",
+      "Swap genre, keep melody",
+      "Balance the mix",
+    ];
   }
   function renderChips() {
     const host = $("as-chips"); if (!host) return;
