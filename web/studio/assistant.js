@@ -123,7 +123,7 @@ export function createAssistant(hooks) {
   }
   function traceEl(m) {
     const ru = msgIsRu(m);
-    const live = Boolean(m.phase);
+    const live = m.phase === "thinking";
     const hasSong = Boolean(hooks.song?.()?.layers?.length);
     const raw = m.traces || [];
     const shown = live ? raw : raw.filter((t) => t.kind !== "prompt" && t.kind !== "result");
@@ -239,12 +239,86 @@ export function createAssistant(hooks) {
     data.messages.push(reply);
     render();
     const node = log.lastElementChild;
-    const update = () => { node.replaceChildren(...messageEl(reply).childNodes); log.scrollTop = log.scrollHeight; };
+    // Patch each message slot independently so streaming prose tokens never recreate or flicker the trace/changes DOM.
+    let traceNode = node.querySelector(".as-trace, .as-trace-solo");
+    let textNode = null, chgNode = null, errNode = null;
+    let lastTraceKey = "", lastTextKey = "", lastChgKey = "", lastErr = "";
+    let rafId = 0;
+    const flush = () => {
+      rafId = 0;
+      const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 64;
+      const liveTrace = reply.phase === "thinking";
+      const resT = (reply.traces || []).find((t) => t.kind === "result");
+      const traceKey = `${liveTrace ? 1 : 0}|${reply.traces.length}|${resT?.seconds ?? reply.seconds ?? ""}`;
+      if (traceKey !== lastTraceKey && (reply.traces.length || liveTrace)) {
+        lastTraceKey = traceKey;
+        const next = traceEl(reply);
+        // Update summary text in place when the steps list did not change, so open details never replay reveal animation.
+        const sameSteps = traceNode?.tagName === "DETAILS" && next.tagName === "DETAILS"
+          && traceNode.querySelector(".as-steps")?.textContent === next.querySelector(".as-steps")?.textContent;
+        if (sameSteps) {
+          const s0 = traceNode.querySelector("summary"), s1 = next.querySelector("summary");
+          if (s0 && s1) {
+            s0.className = s1.className;
+            const l0 = s0.querySelector(".as-trace-label"), l1 = s1.querySelector(".as-trace-label");
+            if (l0 && l1) l0.textContent = l1.textContent;
+          }
+        } else if (traceNode) {
+          traceNode.replaceWith(next);
+          traceNode = next;
+        } else {
+          node.prepend(next);
+          traceNode = next;
+        }
+      }
+      const txt = prose(reply.content);
+      const textKey = `${txt}|${reply.phase ? 1 : 0}`;
+      if (textKey !== lastTextKey) {
+        lastTextKey = textKey;
+        if (txt) {
+          if (!textNode) {
+            textNode = el("div", "as-text md");
+            if (traceNode) traceNode.after(textNode); else node.prepend(textNode);
+          }
+          textNode.replaceChildren(renderMarkdown(txt, { partial: Boolean(reply.phase) }));
+        } else if (textNode) {
+          textNode.remove(); textNode = null;
+        }
+      }
+      const chgKey = `${reply.v || ""}|${reply.pills.map((p) => `${p.ok ? 1 : 0}:${p.text}`).join("|")}`;
+      if (chgKey !== lastChgKey) {
+        lastChgKey = chgKey;
+        if (reply.pills.length || reply.v) {
+          const next = changesEl(reply);
+          if (chgNode) chgNode.replaceWith(next);
+          else if (errNode) errNode.before(next);
+          else node.append(next);
+          chgNode = next;
+        } else if (chgNode) {
+          chgNode.remove(); chgNode = null;
+        }
+      }
+      const err = reply.error || "";
+      if (err !== lastErr) {
+        lastErr = err;
+        if (err) {
+          if (!errNode) { errNode = el("div", "as-error"); node.append(errNode); }
+          errNode.textContent = err;
+        } else if (errNode) {
+          errNode.remove(); errNode = null;
+        }
+      }
+      if (nearBottom) log.scrollTop = log.scrollHeight;
+    };
+    const update = (immediate = false) => {
+      if (immediate) { if (rafId) { cancelAnimationFrame(rafId); rafId = 0; } flush(); return; }
+      if (!rafId) rafId = requestAnimationFrame(flush);
+    };
     const ctrl = new AbortController();
     streaming = ctrl; setSending(true); tile();
     const t0 = performance.now();
     let chain = Promise.resolve();
-    const run = (fn) => { chain = chain.then(fn).catch((e) => { reply.pills.push({ ok: false, text: String(e.message || e) }); }).then(update); };
+    const run = (fn) => { chain = chain.then(fn).catch((e) => { reply.pills.push({ ok: false, text: String(e.message || e) }); }).then(() => update(true)); };
     try {
       const r = await fetch("/api/vibe/chat", {
         method: "POST", headers: { "Content-Type": "application/json" }, signal: ctrl.signal,
@@ -276,10 +350,10 @@ export function createAssistant(hooks) {
               ok: payload.ok,
               seconds: payload.seconds,
             });
-            update();
+            update(true);
           }
         } else if (event === "error") {
-          reply.error = payload.message; update();
+          reply.error = payload.message; update(true);
         } else if (event === "done") {
           reply.seconds = payload.seconds;
         }
@@ -294,7 +368,7 @@ export function createAssistant(hooks) {
       save();
       streaming = null; setSending(false);
       if (!isOpen()) unread = true;
-      tile(); update();
+      tile(); update(true);
     }
   }
 
