@@ -183,7 +183,7 @@ function emit(out, pitch, start, dur, v, spanStart, spanEnd) {
 }
 const sortNotes = (notes) => notes.sort((a, b) => a.start - b.start || a.pitch - b.pitch);
 
-export const VOICINGS = ["piano", "felt", "guitar_strum", "arpeggio", "pad", "power_chords", "staccato_funk"];
+export const VOICINGS = ["piano", "felt", "guitar_strum", "arpeggio", "pad", "power_chords", "staccato_funk", "anime_piano", "cinematic_ballad", "neo_soul"];
 
 /**
  * Chord part over a span. octave sets the register (4 = right hand around middle C); energy 0..100 drives rhythm
@@ -248,16 +248,95 @@ export function buildChordProgression({ chords, spanStart = 0, spanBeats = 16, v
         break;
       }
       case "arpeggio": {
-        // Natural guitar "let ring" arpeggio: strings ring across consecutive plucks instead of choking staccato.
-        const step = e >= 80 ? 0.5 : 0.5;
+        // Flowing "let ring" arpeggio with organic phrase velocity contour instead of flat robotic ticks.
+        const step = 0.5;
         const up = [...upper, upper[0] + 12];
         const cycle = [...up, ...up.slice(1, -1).reverse()];
         for (let t = 0, k = 0; t < beats - 1e-9; t += step, k++) {
+          const phraseWave = Math.round(Math.sin((t / Math.max(1, beats)) * Math.PI) * 10);
           const onBeat = (start + t) % 1 < 1e-9;
-          const ring = Math.min(beats - t, step * 2.4);
-          emit(out, cycle[k % cycle.length], start + t, ring, vel(e, onBeat ? 4 : -5), s0, end);
+          const ring = Math.min(beats - t, step * 2.6);
+          emit(out, cycle[k % cycle.length], start + t, ring, vel(e, (onBeat ? 3 : -7) + phraseWave - 3), s0, end);
         }
-        if (e >= 40) emit(out, bass, start, beats * 0.96, vel(e, -6), s0, end);
+        if (e >= 35) emit(out, bass, start, beats * 0.96, vel(e, -8), s0, end);
+        break;
+      }
+      case "anime_piano": {
+        // RADWIMPS / Shinkai two-hand accompaniment: flowing broken-tenth left hand + syncopated 3+3+2 right-hand shimmer.
+        const hasFifth = chord.intervals.includes(7);
+        const fifth = hasFifth ? above(chord.rootPc + 7) : above(chord.rootPc);
+        const lhWave = [bass, fifth, bass + 12, upper[0], bass + 12, fifth, upper[0], upper[Math.min(1, upper.length - 1)]];
+        const rhTop = upper[upper.length - 1];
+        const bell = rhTop + 12 <= 96 ? rhTop + 12 : rhTop;
+        for (let barAt = 0; barAt < beats - 1e-9; barAt += bpb) {
+          const rem = Math.min(bpb, beats - barAt);
+          if (e < 45) {
+            // Fragile Intro: wide bass + sparse crystalline upper shimmer with generous air.
+            emit(out, bass, start + barAt, rem * 0.96, vel(e * 0.7, -8), s0, end);
+            if (rem >= 1.5) emit(out, fifth, start + barAt + 0.5, Math.min(rem - 0.5, 2.5), vel(e * 0.65, -14), s0, end);
+            for (const [idx, off] of [[0, 1.0], [1, 2.5], [2, 3.5]]) {
+              if (off < rem - 1e-9) emit(out, idx === 2 ? bell : upper[idx % upper.length], start + barAt + off, Math.min(rem - off, 1.8), vel(e * 0.72, idx === 2 ? -6 : -10), s0, end);
+            }
+          } else {
+            // Flowing broken-tenth left hand (overlapping sustain pedal feel).
+            const lhSteps = e >= 75 ? [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5] : [0, 0.5, 1, 1.5, 2, 2.5, 3];
+            for (let k = 0; k < lhSteps.length; k++) {
+              const t = barAt + lhSteps[k] * (bpb / 4);
+              if (t >= beats - 1e-9) break;
+              const p = lhWave[k % lhWave.length];
+              const isDown = k === 0;
+              emit(out, p, start + t, Math.min(beats - t, isDown ? rem * 0.95 : 1.6), vel(e, isDown ? 4 : -12 + (k % 4 === 2 ? 4 : 0)), s0, end);
+              if (isDown && e >= 80 && bass - 12 >= 28) emit(out, bass - 12, start + t, rem * 0.92, vel(e, 2), s0, end);
+            }
+            // Right-hand syncopated 3+3+2 shimmer (0, 1.5, 3.0) + delicate upper sparkle.
+            const rhGrid = e >= 80 ? [0, 1.5, 2.5, 3.0] : [0, 1.5, 3.0];
+            for (const [gi, g] of rhGrid.entries()) {
+              const t = barAt + g * (bpb / 4);
+              if (t >= beats - 1e-9) continue;
+              const len = Math.min(beats - t, gi === 0 ? 1.45 : 1.25);
+              for (const [i, p] of upper.entries()) {
+                emit(out, p, start + t + i * 0.012, len, vel(e, (g === 0 ? 2 : g === 1.5 ? 5 : -2) - i * 2), s0, end);
+              }
+              if (e >= 75 && g === 1.5) emit(out, bell, start + t + 0.025, Math.min(beats - t, 1.8), vel(e, 6), s0, end);
+            }
+          }
+        }
+        break;
+      }
+      case "cinematic_ballad": {
+        // Film-score piano: deep warm bass, gently rolled middle harmony, and delicate high bell echoes.
+        const top = upper[upper.length - 1];
+        const sparkle = top + 12 <= 96 ? top + 12 : top;
+        const lowOct = bass - 12 >= 28 ? bass - 12 : bass;
+        emit(out, bass, start, beats * 0.98, vel(e * 0.85, -4), s0, end);
+        if (e >= 65 && lowOct !== bass) emit(out, lowOct, start, beats * 0.96, vel(e * 0.85, -6), s0, end);
+        for (const [i, p] of upper.entries()) {
+          const off = (i + 1) * 0.035;
+          if (off < beats) emit(out, p, start + off, Math.max(0.25, beats * 0.96 - off), vel(e * 0.8, -6 - i * 2), s0, end);
+        }
+        if (beats >= 2.5) emit(out, sparkle, start + beats * 0.55, Math.min(beats * 0.45, 1.8), vel(e * 0.72, -10), s0, end);
+        if (beats >= 3.5 && e >= 45) emit(out, upper[0] + 12 <= 92 ? upper[0] + 12 : top, start + beats * 0.82, Math.min(beats * 0.25, 1.2), vel(e * 0.65, -14), s0, end);
+        break;
+      }
+      case "neo_soul": {
+        // Warm rolled chords + behind-the-beat soft ghost comping stabs.
+        for (let barAt = 0; barAt < beats - 1e-9; barAt += bpb) {
+          const rem = Math.min(bpb, beats - barAt);
+          emit(out, bass, start + barAt, rem * 0.92, vel(e * 0.82, -2), s0, end);
+          for (const [i, p] of upper.entries()) {
+            const off = i * 0.028;
+            if (barAt + off < beats) emit(out, p, start + barAt + off, Math.min(rem - off, rem * 0.62), vel(e * 0.82, -4 - i * 2), s0, end);
+          }
+          // Soft syncopated ghost re-strikes on the "and of 2" and "and of 4".
+          const ghosts = e >= 60 ? [1.75, 3.5] : [2.5];
+          for (const g of ghosts) {
+            const t = barAt + g * (bpb / 4);
+            if (t >= beats - 1e-9) continue;
+            for (const [i, p] of upper.slice(-3).entries()) {
+              emit(out, p, start + t + i * 0.015, Math.min(beats - t, 0.42), vel(e * 0.75, -16 - i * 2), s0, end);
+            }
+          }
+        }
         break;
       }
       case "power_chords": {

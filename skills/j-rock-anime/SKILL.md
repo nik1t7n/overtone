@@ -20,15 +20,16 @@ Bright, urgent, cinematic. A felt or grand piano carries syncopated arpeggios, a
 - Pre 78: snare 8ths then 16ths across the last bar, bass climbs, crash on the downbeat.
 - Chorus 95: melody up an octave (or a fourth), guitar power chords, strings pad, open hats.
 
-## Fast ops (prefer these to note dumps)
+## Accompaniment + Singing Melody (NEVER bare block chords alone!)
+- Use `voicing: "anime_piano"` (flowing broken-tenth left hand + syncopated 3+3+2 right-hand shimmer) for the piano accompaniment bed, AND **always compose a real singing right-hand melody** (`upsert_layer` / `patch_section`) with a memorable 4-bar motif, breathing rests, anticipations on the "and of 4", and an octave lift + borrowed tear-jerk chord (`V/vi` or `IV -> iv`) in the Chorus!
 ```
-{"op":"apply_chord_progression","layerId":"piano","sectionId":"chorus","chords":["Abmaj7","Bb","Gm7","Cm"],"voicing":"arpeggio","octave":4,"energy":95}
-{"op":"generate_bassline","layerId":"bass","chords":["Abmaj7","Bb","Gm7","Cm"],"style":"eighth_rock","energy":80}
+{"op":"apply_chord_progression","layerId":"piano","sectionId":"verse","chords":["Abmaj7","Bb","Gm7","Cm7"],"voicing":"anime_piano","octave":4,"energy":62}
+{"op":"apply_chord_progression","layerId":"piano","sectionId":"chorus","chords":["Abmaj7","Bb","G7/B","Cm7","Abmaj7","Abm6","Eb/G","Bb"],"voicing":"anime_piano","octave":4,"energy":92}
+{"op":"apply_groove","layerId":"piano","humanizeMs":12,"strumMs":16}
+{"op":"generate_bassline","layerId":"bass","chords":["Abmaj7","Bb","Gm7","Cm7"],"style":"eighth_rock","energy":80}
 {"op":"generate_drum_groove","layerId":"drums","sectionId":"pre","style":"jrock","energy":78,"fill":true}
-{"op":"set_section_energy","sectionId":"chorus","energy":95,"scaleVelocity":true}
-{"op":"transpose","layerId":"melody","semitones":12,"sectionId":"chorus"}
 ```
-Bus: `{"op":"set_bus","warmth":45,"space":40,"glue":60,"sidechain":10}`. Pan guitar 25 left, strings 20 right.
+Bus: `{"op":"set_bus","warmth":26,"space":42,"glue":52,"sidechain":10}`. Pan guitar 25 left, strings 20 right.
 
 ## Melody rules
 - Syncopate: push phrase starts to the "and" of 4 so lines tumble into the bar.

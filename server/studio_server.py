@@ -35,13 +35,14 @@ import time
 import urllib.parse
 
 try:
-    from . import critic, envfile, llm, prompt, skills
+    from . import critic, envfile, llm, prompt, references, skills
 except ImportError:  # run as a script: python3 server/studio_server.py
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import critic
     import envfile
     import llm
     import prompt
+    import references
     import skills
 
 MAX_PCM_CACHE_BYTES = 128 * 1024 * 1024
@@ -557,6 +558,9 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
                 if path == "/api/skills":
                     self._send_json(200, {"skills": skills.list_skills_meta()})
                     return
+                if path == "/api/references":
+                    self._send_json(200, {"references": references.list_breakdowns_meta()})
+                    return
                 if path == "/api/soundfont":
                     self._serve_soundfont()
                     return
@@ -729,9 +733,10 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
         last = str(users[-1].get("content") or "") if users else ""
         t_prep = time.perf_counter()
         active = skills.select_skills(last, song, users[:-1])
+        refs = references.select_breakdowns(last, song, [m.get("content") for m in users[:-1]])
         review = critic.critique_song_ir(song) if isinstance(song, dict) and song.get("layers") else None
         user_prompt = prompt.build_prompt(messages, song, req.get("catalog"), req.get("context"),
-                                          skills=active, critic=review)
+                                          skills=active, critic=review, references=refs)
         prep_ms = round((time.perf_counter() - t_prep) * 1000, 1)
         info = llm.provider_info()
 
@@ -753,6 +758,9 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
             for sk in active:
                 self._sse("trace", {"step": f"Loaded skill: {sk['name']}", "kind": "skill", "name": sk["name"],
                                     "matched": sk["matched"]})
+            for rf in refs:
+                self._sse("trace", {"step": f"Reference: {rf['title']}", "kind": "reference", "name": rf["name"],
+                                    "title": rf["title"]})
             if review is not None:
                 self._sse("trace", {"step": f"Critic: {review['summary']}", "kind": "critic", "score": review["score"],
                                     "ok": review["ok"], "issues": [i["kind"] for i in review["issues"]]})

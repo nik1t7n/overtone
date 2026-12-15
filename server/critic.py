@@ -237,10 +237,44 @@ def _check_levels(layers, issues):
                        "fix": "lower the two loudest layers to about 0.65"})
 
 
+_NOTE_NAMES = ("C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B")
+
+
+def _midi_name(p):
+    return f"{_NOTE_NAMES[p % 12]}{(p // 12) - 1}"
+
+
+def _song_profile(melodic):
+    """Purely factual musical telemetry per melodic layer (zero penalties, zero hardcoded rules).
+    Gives the Producer objective visibility into range, dynamics, rhythm variety and polyphony."""
+    out = []
+    for layer, notes in melodic[:8]:
+        if not notes:
+            continue
+        pitches = [p for p, *_ in notes]
+        vels = [v for *_, v in notes]
+        durs = {round(d * 8) / 8 for _, _, d, _ in notes}
+        onsets = {}
+        for p, s, _, _ in notes:
+            k = round(s * 8) / 8
+            onsets[k] = onsets.get(k, 0) + 1
+        chord_share = sum(1 for c in onsets.values() if c >= 3) / max(1, len(onsets))
+        texture = "chords" if chord_share > 0.65 else ("polyphonic" if chord_share > 0.15 else "single-line")
+        out.append({
+            "layer": _label(layer),
+            "notes": len(notes),
+            "range": f"{_midi_name(min(pitches))}..{_midi_name(max(pitches))}",
+            "vel": f"{round(min(vels))}..{round(max(vels))}",
+            "rhythmValues": len(durs),
+            "texture": texture,
+        })
+    return out
+
+
 # ---------------------------------------------------------------- entry point
 def critique_song_ir(ir):
     if not isinstance(ir, dict):
-        return {"score": 100, "ok": True, "issues": [], "clashes": 0, "summary": "score 100 · empty song"}
+        return {"score": 100, "ok": True, "issues": [], "clashes": 0, "profile": [], "summary": "score 100 · empty song"}
     layers = [l for l in ir.get("layers") or [] if isinstance(l, dict)]
     issues = []
     melodic = [(l, _notes(l)) for l in layers if not _is_drums(l) and not _is_stem(l)]
@@ -253,6 +287,7 @@ def critique_song_ir(ir):
     _check_mud(playing, issues)
     _check_energy(ir, [l for l in layers if not _is_stem(l)], issues)
     _check_levels(layers, issues)
+    profile = _song_profile(playing)
 
     issues.sort(key=lambda i: -PENALTY[i["severity"]])
     score = max(0, 100 - sum(PENALTY[i["severity"]] for i in issues))
@@ -260,5 +295,5 @@ def critique_song_ir(ir):
     kinds = sorted({i["kind"] for i in issues if i["kind"] != "clash"})
     summary = f"score {score} · {clashes} clash{'es' if clashes != 1 else ''}"
     summary += f" · {', '.join(k.replace('_', ' ') for k in kinds)}" if kinds else " · clean"
-    return {"score": score, "ok": ok, "issues": issues, "clashes": clashes, "summary": summary}
+    return {"score": score, "ok": ok, "issues": issues, "clashes": clashes, "profile": profile, "summary": summary}
 

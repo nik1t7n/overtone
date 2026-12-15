@@ -162,6 +162,10 @@ export function createAssistant(hooks) {
       const label = prettySkill(t.name, ru);
       return ru ? `Ориентир - ${label}` : `Using ${label} playbook`;
     }
+    if (t.kind === "reference") {
+      const label = t.title || prettySkill(t.name, ru);
+      return ru ? `Разбор - ${label}` : `Studied ${label}`;
+    }
     if (t.kind === "critic") {
       const score = t.score;
       const issues = Array.isArray(t.issues) ? [...new Set(t.issues)] : [];
