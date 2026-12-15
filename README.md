@@ -4,7 +4,7 @@
   <p><strong>Vibe produce your music - iterative, versioned, multi-layer local AI music studio.</strong></p>
 
   <p>
-    <a href="#why"><img src="https://img.shields.io/badge/v0.2.0-Vibe%20%7C%20Studio%20%2B%20SF2%20DSP-18222c?style=flat-square" height="20" alt="Overtone v0.2.0" /></a>
+    <a href="#why"><img src="https://img.shields.io/badge/v0.3.0-Vibe%20%7C%20Studio%20%2B%20Studio%20Guitars-18222c?style=flat-square" height="20" alt="Overtone v0.3.0" /></a>
     <a href="#why"><img src="https://img.shields.io/badge/Open%20Skills-SKILL.md%20%2B%20Self--Critic-1e755e?style=flat-square" height="20" alt="Open Producer Skills" /></a>
     <a href="#ai-producer-providers"><img src="https://img.shields.io/badge/AI%20Producer-Claude%20%7C%20Codex%20%7C%20OpenAI%20%7C%20Gemini%20%7C%20Ollama-2563a8?style=flat-square" height="20" alt="Multi-Provider LLM" /></a>
     <a href="#progressive-audio-tiers"><img src="https://img.shields.io/badge/Local%20Audio-ACE%20Music%20%7C%20Demucs%20%7C%20ACE--Step%201.5-d97706?style=flat-square" height="20" alt="Local Audio Pipeline" /></a>
@@ -26,13 +26,13 @@
 
 **Overtone** brings **vibe producing** to local music creation - like vibe coding, for music. Describe a feeling, sketch or hum a melody, lock the parts you love, render a unified studio band into 6 synced stems, and iterate layer by layer with Git-style versioning.
 
-It runs with **zero `node_modules`**, **zero frontend bundler**, and **zero required Python packages** for the core studio. Start in 2 seconds on any laptop in Tier 0 (full WebAudio + SF2 SoundFont DAW, Studio Master Bus DSP, Scale-Lock Piano Roll, 37 instruments, 9 drum kits, 4 instant-play starters, and an AI Producer with open `SKILL.md` production playbooks), then plug in local Apple Silicon or CUDA audio models whenever you want neural band rendering, 6-stem splitting, Lego overdubs, Repaint, and 1-to-1 lyrics-swap covers.
+It runs with **zero `node_modules`**, **zero frontend bundler**, and **zero required Python packages** for the core studio. Start in 2 seconds on any laptop in Tier 0 (full WebAudio + built-in CC0 studio multi-samples + SF2 SoundFont DAW, Per-Layer Tone & Guitar Rig DSP, Studio Master Bus, Scale-Lock Piano Roll, 40 instruments, 9 drum kits, 4 instant-play starters, 30fps Harmonic Orb MP4 export, and an AI Producer with open `SKILL.md` production playbooks), then plug in local Apple Silicon or CUDA audio models whenever you want neural band rendering, 6-stem splitting, Lego overdubs, Repaint, and 1-to-1 lyrics-swap covers.
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/preview-v2-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/preview-v2-light.png" />
-    <img src="assets/preview-v2-light.png" alt="Overtone v0.2 Vibe workspace" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/preview-v3-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/preview-v3-light.png" />
+    <img src="assets/preview-v3-light.png" alt="Overtone v0.3 Vibe workspace" width="100%" />
   </picture>
 </p>
 
@@ -42,11 +42,19 @@ One-shot prompt-to-MP3 is a parlor trick. Even when you pin a random seed, every
 
 **Vibe producing treats a song like versioned code:**
 
-- **Graded `Vibe | Studio` Workspace:** Open in calm **Vibe** mode - a unified multi-layer Energy Wave with draggable section dynamics, tactile instrument tiles with lock/mute, 4 instant-play starters, seamless `Tab` A/B diffing (`Before` vs `vN`), and a Nornwave Producer panel (`Cmd+J`) with collapsible execution traces. Flip to **Studio** mode (`Tracks | Piano | Cover`) whenever you want full multitrack lanes, Master Bus DSP (`Warmth / Space / Glue / Sidechain`), or the Scale-Lock Piano Roll.
-- **Pro Local Browser Sound (Tier 0):** Pure ES-module SF2 SoundFont2 binary parser (`web/studio/soundfont.js`) cached in IndexedDB (`make soundfont` fetches `GeneralUser-GS.sf2` for all 37 instruments + drum kits), routed through a procedural Studio Master Bus (`web/studio/dsp.js` - convolution reverb, tape warmth, glue compression, and kick-to-bass sidechain ducking).
-- **Open Producer Skills + Sub-50ms Self-Critic:** Genre playbooks live as plain `skills/*/SKILL.md` files (`j-rock-anime`, `soviet-post-punk`, `stadium-90s-pop`, `lofi-hiphop`, `parody-cover`, `mixing-mastering`). High-leverage music-theory ops (`apply_chord_progression`, `generate_bassline`, `generate_drum_groove`, `set_section_energy`, `set_bus`, `apply_groove`) cut producer tokens by ~10x, while a deterministic music critic catches semitone clashes, low-end mud, and flat energy arcs before you press Play.
-- **Lock What Works, Rewrite the Rest:** Lock any track verbatim, mute/solo stems, loop sections, and branch or roll back across `v1 -> v2 -> v3` commits.
+- **Dual-Rail `Vibe | Studio` Workspace:** Open in calm **Vibe** mode with collapsible, drag-resizable **Projects** (`Today / Earlier`, inline rename/duplicate/delete) and **Producer** sidebars (folding cleanly into symmetric `54px` icon rails), a unified Energy Wave with smooth playhead scrubbing and draggable section dynamics, compact instrument tiles with 1-click Solo (`S`), Lock, and live **Tone & FX**, plus seamless **Any-to-Any Version History** (`v1 -> vN` with live `Tab` A/B compare, diff summary, restore, and save-as-new-song). Flip to **Studio** mode (`Tracks | Piano | Cover`) whenever you want full multitrack lanes, Master Bus DSP (`Warmth / Space / Glue / Sidechain`), or the Scale-Lock Piano Roll.
+- **Built-In Studio Multi-Samples + Guitar Rig DSP (Tier 0):** Ships with local CC0 studio multi-samples right out of the box - **Salamander Grand Piano** plus **FreePats Fender Clean**, **Fender Jazz**, and **Spanish Classical Guitar** (13 natural unlooped notes each) - paired with a pure ES-module SF2 SoundFont2 parser (`web/studio/soundfont.js`, IndexedDB cached via `make soundfont`) for all 40 instruments and 9 drum kits. Every layer runs through its own live strip (`Drive`, 3.4 kHz analog BBD stereo `Chorus`, tempo-synced tape `Echo`, hall `Space`, natural string `Ring`, `Tone`, and `Pan`) and crystal-clean JC-120 or tube overdrive guitar rigs, identical in live playback, Piano Roll, and offline export.
+- **Full UI-to-Agent Parity & Open Skills:** A single-source live UI manifest (`web/studio/manifest.js`) keeps the AI Producer synchronized with every project, version, chat thread, export format, and layer FX knob. Genre playbooks live as plain `skills/*/SKILL.md` files (`j-rock-anime`, `soviet-post-punk`, `stadium-90s-pop`, `lofi-hiphop`, `parody-cover`, `mixing-mastering`), while a sub-50ms deterministic music critic catches semitone clashes, low-end mud, and flat energy arcs before playback.
+- **Fast Multi-Format Export + 30fps Harmonic Orb MP4:** Parallel chunked offline rendering exports studio-grade `MP3` (320 kbps), `WAV` (48 kHz lossless), `M4A`, `FLAC`, `SMF Type 1 MIDI`, `ABC` sheet scores, and a silky **30fps Harmonic Orb MP4** video card (`16:9`, `1:1`, `9:16` in Auto/Dark/Light theme) ready to drop straight onto X or Telegram.
 - **One-Pass Synced Band -> 6 Stems -> Surgical Overdubs:** Instead of stacking independent generations over bare MIDI (which drifts in timing), Overtone renders the full band in one unified pass locked to your exact notes, auto-splits it into 6 time-locked stems via Demucs, and lets you overdub single parts (`+ Layer`), regenerate spans (`Repaint`), or swap lyrics 1-to-1 (`Cover`) over an already-locked groove.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/preview-fx-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/preview-fx-light.png" />
+    <img src="assets/preview-fx-light.png" alt="Overtone v0.3 Per-Layer Tone and Guitar Rig popover" width="100%" />
+  </picture>
+</p>
 
 ## Architecture
 
@@ -58,7 +66,7 @@ One-shot prompt-to-MP3 is a parlor trick. Even when you pin a random seed, every
   </picture>
 </p>
 
-- **Zero-Build Browser Studio (`web/`):** Vanilla ES modules, zero-dep SF2 SoundFont2 parser + IndexedDB cache, Studio Master Bus DSP (`dsp.js`), deterministic music theory & human groove engine (`theory.js`), 37 instruments, 9 drum kits, Scale-Lock Canvas Piano Roll, offline master WAV renderer, and SMF Type 1 MIDI + ABC exporter.
+- **Zero-Build Browser Studio (`web/`):** Vanilla ES modules, local CC0 multi-samples (Salamander Grand Piano + FreePats Fender Clean, Fender Jazz, Spanish Classical Guitar), zero-dep SF2 SoundFont2 parser + IndexedDB cache, per-layer Guitar Rig & Studio Master Bus DSP (`dsp.js`), deterministic music theory & human groove engine (`theory.js`), 40 instruments, 9 drum kits, Scale-Lock Canvas Piano Roll, parallel chunked offline renderer, 30fps Harmonic Orb MP4 video encoder (`video.js`), live UI manifest (`manifest.js`), and SMF Type 1 MIDI + ABC exporter.
 - **Open Skills, Self-Critic & Compact Song IR (`skills/`, `server/`):** Trigger-matched `skills/*/SKILL.md` production playbooks, sub-10ms deterministic music critic (`server/critic.py`, `web/studio/critic.js`), SSE agent traces, and ~60%-smaller tuple Song IR compaction with atomic musical & surgical ops.
 - **One-Shot GPU Workers (`workers/`):** Demucs (`htdemucs_6s`) and ACE-Step 1.5 XL Base (`lego`, `repaint`, `cover`) run in serialized one-shot processes so VRAM/unified memory returns to zero between jobs.
 - **Local or Two-Machine Opus Streaming:** Run everything on one machine, or keep the lightweight UI on your laptop while streaming Opus-compressed audio (`11-16x` smaller) from a remote Mac Studio or Linux GPU box.
@@ -111,7 +119,7 @@ The UI discovers active capabilities dynamically from `GET /api/vibe/capabilitie
 
 | Tier | Backend | Unlocks | Measured M3 Ultra Speed |
 |---|---|---|---|
-| **Tier 0** | Built-in WebAudio + SF2 + LLM | `Vibe \| Studio`, Energy Wave, Tab A/B Diff, SF2 SoundFont + Master Bus DSP, Scale-Lock Piano Roll, `SKILL.md` Producer, Git versions, WAV/MIDI/ABC export | Instant |
+| **Tier 0** | Built-in WebAudio + Studio Samples + SF2 + LLM | `Vibe \| Studio`, dual-rail Projects & Multi-Chat shell, Energy Wave, Any-to-Any `Tab` A/B Diff, CC0 Piano/Guitar multi-samples + SF2 + Per-Layer Tone & Guitar Rig DSP, Scale-Lock Piano Roll, `SKILL.md` Producer with UI Action Parity, MP3/MP4/WAV/M4A/FLAC/MIDI/ABC export | Instant |
 | **Tier 1** | + [ACE Music V1 Flash](https://acemusic.ai/) | Neural melody generation & one-pass full-band renders (4-bit MLX) | ~20s for 40s song (~2x RT) |
 | **Tier 2** | + Demucs `htdemucs_6s` | Automatic 6-stem separation (`Vocals`, `Drums`, `Bass`, `Guitar`, `Piano`, `Other`) | ~3.7s for 52s song |
 | **Tier 3** | + [ACE-Step 1.5 XL Base](https://github.com/ace-step/ACE-Step-1.5) | `+ Layer` (Lego overdubs), `Repaint` span edits, `Cover` (1-to-1 lyrics swap) | ~35-58s (MLX DiT + VAE) |
@@ -121,17 +129,18 @@ The UI discovers active capabilities dynamically from `GET /api/vibe/capabilitie
 
 Overtone is built in the open for anyone who wants iterative, agent-native music production without heavyweight installs or cloud lock-in:
 
-- **v0.3 - Pro Local Sound & Open Skills**
-  - Custom `.sf2` SoundFont drag-and-drop and per-track stereo pan, send reverb, and drive controls with full UI-to-Producer parity.
-  - Automatic Producer self-repair loop - run the deterministic music critic after every patch and silently resolve clashes or low-end mud before playback.
-  - Expanded open-source `skills/*/SKILL.md` library (synthwave, phonk, orchestral, indie acoustic, house/DnB) plus one-command community skill install.
-- **v0.4 - Pluggable Neural Backends**
+- **v0.3 (Shipped) - Pro Local Sound, Dual-Rail Shell & Full Agent Parity**
+  - Built-in CC0 studio Fender Clean, Fender Jazz, and Spanish Classical Guitar multi-samples + JC-120 / tube guitar rigs, stereo BBD chorus, tempo-synced tape echo, and live Per-Layer Tone & FX popover with full UI-to-Producer parity.
+  - Dual-rail collapsible Projects sidebar, human `v1 -> vN` Version History with Any-to-Any `Tab` A/B compare, per-project Multi-Chat Manager, and single-source live UI manifest.
+  - Fast parallel offline bounce + 30fps Harmonic Orb MP4 video export (`16:9 / 1:1 / 9:16`, Auto/Dark/Light themes), MP3, M4A, FLAC, WAV, MIDI, and ABC.
+- **v0.4 - Pluggable Neural Backends & Expanded Instruments**
+  - Custom `.sf2` SoundFont drag-and-drop plus expanded CC0 studio multi-samples (acoustic steel guitar, upright/electric bass, brass & strings) and automatic Producer critic self-repair loop.
   - Unified model adapter across local and hosted music models (ACE Music V1 Flash, ACE-Step 1.5 XL, YuE2, MusicGen, and cloud APIs for laptops without local GPUs).
-  - One-click hybrid stem loop directly from Vibe mode (`Vibe -> Render -> 6 Stems -> Lock -> Overdub / Cover`).
-  - Lyrics & Parody Studio with bar-locked syllable alignment and automatic cover-strength tuning.
+  - One-click hybrid stem loop directly from Vibe mode (`Vibe -> Render -> 6 Stems -> Lock -> Overdub / Cover`) and bar-locked Lyrics & Parody Studio.
 - **v0.5 - Shareable Projects & Agent Ecosystem**
-  - Single-file `.overtone.json` project export/import preserving full `v1 -> vN` Git history, energy curves, and master bus settings.
+  - Single-file `.overtone.json` project export/import preserving full `v1 -> vN` version history, energy curves, per-layer FX, and master bus settings.
   - Built-in **Overtone MCP server** so external coding agents (Claude Code, Codex, Cursor) can compose, mix, and audition tracks live in your browser.
+  - Expanded open-source `skills/*/SKILL.md` community library (synthwave, phonk, orchestral, indie acoustic, house/DnB) with one-command install.
 
 ## Testing
 
@@ -139,7 +148,7 @@ Overtone is built in the open for anyone who wants iterative, agent-native music
 make test
 ```
 
-Runs the full zero-dependency JavaScript test suite (`tests/*.mjs`: SF2 parser, Master Bus DSP, music theory & groove, self-critic, 4 starters, Song IR surgical & generative ops, SMF Type 1 MIDI export, 37 instruments + 9 drum kits, markdown renderer, ABC scoring) and Python server/skills/critic/IR tests (`tests/test_server.py`, `tests/test_skills_critic.py`, `tests/compact_song_ir_test.py`).
+Runs the full zero-dependency JavaScript test suite (`tests/*.mjs`: SF2 parser, Master Bus & Layer FX DSP, music theory & groove, self-critic, 4 starters, Song IR surgical & generative ops, SMF Type 1 MIDI export, 40 instruments + 9 drum kits, markdown renderer, ABC scoring) and Python server/skills/critic/IR tests (`tests/test_server.py`, `tests/test_skills_critic.py`, `tests/compact_song_ir_test.py`).
 
 ## Documentation & Layout
 
@@ -159,6 +168,6 @@ assets/    Logo, dual-theme architecture diagrams, OpenGraph banner, screenshots
 
 ## Credits & License
 
-Built on top of the open-source audio ecosystem: [ACE Music](https://acemusic.ai/), [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) (`@StepFun_ai`), Meta Demucs, SheetSage2, and [Apple MLX](https://github.com/ml-explore/mlx). Sister project to [nik1t7n/undertow](https://github.com/nik1t7n/undertow).
+Built on top of the open-source audio ecosystem: [FreePats](https://freepats.zenvoid.org/) (CC0 1.0 Public Domain studio Fender Clean, Fender Jazz, and Spanish Classical Guitar multi-samples), Salamander Grand Piano, [GeneralUser GS](https://schristiancollins.com/generaluser.php), [ACE Music](https://acemusic.ai/), [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) (`@StepFun_ai`), Meta Demucs, SheetSage2, and [Apple MLX](https://github.com/ml-explore/mlx). Sister project to [nik1t7n/undertow](https://github.com/nik1t7n/undertow).
 
 Released under the [MIT License](LICENSE).
