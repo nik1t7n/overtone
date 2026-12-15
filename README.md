@@ -4,8 +4,9 @@
   <p><strong>Vibe produce your music - iterative, versioned, multi-layer local AI music studio.</strong></p>
 
   <p>
-    <a href="#why"><img src="https://img.shields.io/badge/Zero%20Build-Vanilla%20ES%20%2B%20Stdlib%20Python-18222c?style=flat-square" height="20" alt="Zero Build" /></a>
-    <a href="#ai-producer-providers"><img src="https://img.shields.io/badge/AI%20Producer-Claude%20%7C%20Codex%20%7C%20OpenAI%20%7C%20Gemini%20%7C%20Ollama-1e755e?style=flat-square" height="20" alt="Multi-Provider LLM" /></a>
+    <a href="#why"><img src="https://img.shields.io/badge/v0.2.0-Vibe%20%7C%20Studio%20%2B%20SF2%20DSP-18222c?style=flat-square" height="20" alt="Overtone v0.2.0" /></a>
+    <a href="#why"><img src="https://img.shields.io/badge/Open%20Skills-SKILL.md%20%2B%20Self--Critic-1e755e?style=flat-square" height="20" alt="Open Producer Skills" /></a>
+    <a href="#ai-producer-providers"><img src="https://img.shields.io/badge/AI%20Producer-Claude%20%7C%20Codex%20%7C%20OpenAI%20%7C%20Gemini%20%7C%20Ollama-2563a8?style=flat-square" height="20" alt="Multi-Provider LLM" /></a>
     <a href="#progressive-audio-tiers"><img src="https://img.shields.io/badge/Local%20Audio-ACE%20Music%20%7C%20Demucs%20%7C%20ACE--Step%201.5-d97706?style=flat-square" height="20" alt="Local Audio Pipeline" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" height="20" alt="MIT License" /></a>
   </p>
@@ -29,9 +30,9 @@ It runs with **zero `node_modules`**, **zero frontend bundler**, and **zero requ
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/preview-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/preview-light.png" />
-    <img src="assets/preview-light.png" alt="Overtone studio workspace" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/preview-v2-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/preview-v2-light.png" />
+    <img src="assets/preview-v2-light.png" alt="Overtone v0.2 Vibe workspace" width="100%" />
   </picture>
 </p>
 
@@ -51,9 +52,9 @@ One-shot prompt-to-MP3 is a parlor trick. Even when you pin a random seed, every
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
-    <img src="assets/architecture-dark.svg" alt="Overtone iterative music studio architecture" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-v2-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-v2-light.svg" />
+    <img src="assets/architecture-v2-dark.svg" alt="Overtone v0.2 iterative music studio architecture" width="100%" />
   </picture>
 </p>
 

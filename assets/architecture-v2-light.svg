@@ -76,29 +76,29 @@
     <path d="M 488 214 L 488 274" fill="none" stroke="#d97706" stroke-opacity="0.75" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#l-arrow-amber)"/>
     <path d="M 420 280 L 420 220" fill="none" stroke="#d97706" stroke-opacity="0.75" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#l-arrow-amber)"/>
     <path d="M 326 308 L 166 308 Q 148 308 148 290 L 148 248" fill="none" stroke="#d97706" stroke-opacity="0.75" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#l-arrow-amber)"/>
-    <text x="236" y="300" text-anchor="middle" class="t-loop">Atomic Patches · Live Actions</text>
+    <text x="236" y="300" text-anchor="middle" class="t-loop">Theory Ops · Atomic Patches</text>
 
     <!-- Node 1A -->
     <g filter="url(#l-shadow)">
       <rect x="34" y="76" width="228" height="76" rx="14" fill="#ffffff" stroke="#d5dadf" stroke-width="1.2"/>
     </g>
-    <text x="148" y="108" text-anchor="middle" class="t-title">Tracks &amp; Piano Roll</text>
-    <text x="148" y="130" text-anchor="middle" class="t-sub">37 Synths · 9 Drum Kits · Audio</text>
+    <text x="148" y="108" text-anchor="middle" class="t-title">Vibe | Studio · Scale Lock</text>
+    <text x="148" y="130" text-anchor="middle" class="t-sub">SF2 SoundFont · Master Bus DSP</text>
 
     <!-- Node 1B -->
     <g filter="url(#l-shadow)">
       <rect x="34" y="164" width="228" height="76" rx="14" fill="#ffffff" stroke="#d5dadf" stroke-width="1.2"/>
     </g>
-    <text x="148" y="196" text-anchor="middle" class="t-title">Git-Style Versions</text>
-    <text x="148" y="218" text-anchor="middle" class="t-sub">Lock · Fork · WAV / MIDI / ABC</text>
+    <text x="148" y="196" text-anchor="middle" class="t-title">Git Versions &amp; Theory</text>
+    <text x="148" y="218" text-anchor="middle" class="t-sub">Tab A/B · Lock · WAV / MIDI / ABC</text>
 
     <!-- Node 2: Hero Overtone Server -->
     <g filter="url(#l-glow)">
       <rect x="340" y="96" width="228" height="118" rx="16" fill="url(#l-hero)" stroke="#1e755e" stroke-width="1.2"/>
       <line x1="360" y1="97.2" x2="548" y2="97.2" stroke="#a7f3d0" stroke-opacity="0.55" stroke-width="1.4" stroke-linecap="round"/>
       <text x="454" y="136" text-anchor="middle" class="t-ht">Overtone Server</text>
-      <text x="454" y="160" text-anchor="middle" class="t-hs">Pure Stdlib · Compact Song IR</text>
-      <text x="454" y="180" text-anchor="middle" class="t-hs">Local or Remote Opus Proxy</text>
+      <text x="454" y="160" text-anchor="middle" class="t-hs">SKILL.md · Self-Critic · Song IR</text>
+      <text x="454" y="180" text-anchor="middle" class="t-hs">SoundFont · Local/Remote Opus</text>
     </g>
 
     <!-- Node 3A -->
@@ -133,7 +133,7 @@
     <g filter="url(#l-shadow)">
       <rect x="326" y="280" width="256" height="58" rx="14" fill="#fffbeb" stroke="#f59e0b" stroke-opacity="0.55" stroke-width="1.2"/>
     </g>
-    <text x="454" y="305" text-anchor="middle" class="t-title">AI Producer LLM</text>
+    <text x="454" y="305" text-anchor="middle" class="t-title">AI Producer + SKILL.md</text>
     <text x="454" y="324" text-anchor="middle" class="t-sub">Claude · Codex · OpenAI · Gemini · Ollama</text>
   </g>
 
