@@ -10,6 +10,16 @@ const btn = (cls, text, onclick) => { const b = el("button", cls, text); b.type 
 const fmt = (s) => { s = Math.max(0, Math.round(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 // The reply shows only prose: action blocks (closed or still streaming) are cut out.
 const prose = (text) => String(text || "").replace(/```(song-patch|studio-actions)[\s\S]*?(```|$)/g, "").replace(/```[a-z-]*\s*$/, "").replace(/\s+$/, "");
+// Returns "song-patch" or "studio-actions" while the model is streaming inside an unclosed fenced block.
+function openBlockKind(text) {
+  const re = /```(song-patch|studio-actions)?/g;
+  let open = null, m;
+  while ((m = re.exec(String(text || "")))) {
+    if (open) open = null;
+    else if (m[1]) open = m[1];
+  }
+  return open;
+}
 
 const STORE = "studio.assistant.v1";
 const OPEN_KEY = "studio.assistant.open";
@@ -241,9 +251,18 @@ export function createAssistant(hooks) {
     const node = log.lastElementChild;
     // Patch each message slot independently so streaming prose tokens never recreate or flicker the trace/changes DOM.
     let traceNode = node.querySelector(".as-trace, .as-trace-solo");
-    let textNode = null, chgNode = null, errNode = null;
-    let lastTraceKey = "", lastTextKey = "", lastChgKey = "", lastErr = "";
+    let textNode = null, applyNode = null, chgNode = null, errNode = null;
+    let lastTraceKey = "", lastTextKey = "", lastApplyLabel = "", lastChgKey = "", lastErr = "";
+    let pendingOps = 0;
     let rafId = 0;
+    const applyingLabel = () => {
+      if (!reply.phase && !pendingOps) return "";
+      const kind = openBlockKind(reply.content);
+      const ru = msgIsRu(reply);
+      if (kind === "song-patch") return ru ? "Собираю партии и применяю к треку..." : "Writing layers to track...";
+      if (kind === "studio-actions" || pendingOps > 0) return ru ? "Применяю изменения к треку..." : "Applying changes to track...";
+      return "";
+    };
     const flush = () => {
       rafId = 0;
       const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 64;
@@ -285,6 +304,27 @@ export function createAssistant(hooks) {
           textNode.remove(); textNode = null;
         }
       }
+      const appLbl = applyingLabel();
+      if (appLbl !== lastApplyLabel) {
+        lastApplyLabel = appLbl;
+        app.classList.toggle("is-applying", Boolean(appLbl));
+        if (appLbl) {
+          if (!applyNode) {
+            applyNode = el("div", "as-applying");
+            const eq = el("span", "as-eq");
+            eq.append(el("i"), el("i"), el("i"));
+            applyNode.append(eq, el("span", "as-applying-text", appLbl));
+            if (chgNode) chgNode.before(applyNode);
+            else if (errNode) errNode.before(applyNode);
+            else node.append(applyNode);
+          } else {
+            const sp = applyNode.querySelector(".as-applying-text");
+            if (sp) sp.textContent = appLbl;
+          }
+        } else if (applyNode) {
+          applyNode.remove(); applyNode = null;
+        }
+      }
       const chgKey = `${reply.v || ""}|${reply.pills.map((p) => `${p.ok ? 1 : 0}:${p.text}`).join("|")}`;
       if (chgKey !== lastChgKey) {
         lastChgKey = chgKey;
@@ -318,7 +358,13 @@ export function createAssistant(hooks) {
     streaming = ctrl; setSending(true); tile();
     const t0 = performance.now();
     let chain = Promise.resolve();
-    const run = (fn) => { chain = chain.then(fn).catch((e) => { reply.pills.push({ ok: false, text: String(e.message || e) }); }).then(() => update(true)); };
+    const run = (fn) => {
+      pendingOps++;
+      update(true);
+      chain = chain.then(fn)
+        .catch((e) => { reply.pills.push({ ok: false, text: String(e.message || e) }); })
+        .finally(() => { pendingOps = Math.max(0, pendingOps - 1); update(true); });
+    };
     try {
       const r = await fetch("/api/vibe/chat", {
         method: "POST", headers: { "Content-Type": "application/json" }, signal: ctrl.signal,
@@ -365,6 +411,7 @@ export function createAssistant(hooks) {
       reply.phase = null;
       reply.total = Math.round(performance.now() - t0);
       if (!reply.content && !reply.error && !reply.pills.length) reply.error = "No reply";
+      app.classList.remove("is-applying");
       save();
       streaming = null; setSending(false);
       if (!isOpen()) unread = true;
