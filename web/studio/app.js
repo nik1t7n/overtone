@@ -6,6 +6,7 @@ import { sound, INSTRUMENTS, INSTRUMENT_CATEGORIES, INSTRUMENT_MAP, normalizeIns
 import { MELODY_MOODS } from "./presets.js";
 import { createVibe } from "./vibe.js";
 import { createAssistant } from "./assistant.js";
+import { buildUiManifest } from "./manifest.js";
 import { encodeWav, isStandalone } from "./stems.js";
 import { meterBeats, totalBars, keyToAbc, isStem, isDrums } from "./song_ir.js";
 
@@ -45,6 +46,7 @@ const LS = {
   player: "studio.player.v1",
   cache: "studio.cache.v1",
   sidebar: "studio.sidebar.open",
+  layout: "studio.layout.v1",
   mode: "studio.mode",
 };
 const loadJSON = (k, fallback = null) => {
@@ -138,13 +140,16 @@ const LLM_HINT = "Set ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or inst
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const typing = (t) => t?.closest?.("input, textarea, select, [contenteditable], dialog");
 
-// ---------- theme
-$("theme").onclick = () => {
-  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+// ---------- theme (shared between expanded sidebar footer & collapsed left rail)
+function toggleTheme(want = null) {
+  const next = want === "dark" || want === "light" ? want : (document.documentElement.dataset.theme === "dark" ? "light" : "dark");
   document.documentElement.dataset.theme = next;
   try { localStorage.setItem("studio.theme", next); } catch {}
-  roll?.draw(); vibe.redraw();
-};
+  roll?.draw(); vibe?.redraw();
+  return next;
+}
+$("theme").onclick = () => toggleTheme();
+if ($("theme-rail")) $("theme-rail").onclick = () => toggleTheme();
 
 // Chips that write an English phrase into a description box. A chip replaces the phrase it wrote before; typed text stays.
 function phraseChips(host, options, textarea, { place = "start" } = {}) {
@@ -171,16 +176,146 @@ function phraseChips(host, options, textarea, { place = "start" } = {}) {
   return { apply };
 }
 
-// ---------- sidebar
+// ---------- Nornwave dual-rail sidebars, drag resizers & left Projects list
+const PROJ_COLORS = ["var(--layer-1)", "var(--layer-2)", "var(--layer-3)", "var(--layer-4)", "var(--layer-5)", "var(--layer-6)"];
+let sbTab = "songs"; // "songs" | "renders" (renders tab only shown when audio backend is connected)
+
+function setSidebarTab(tab) {
+  sbTab = tab === "renders" && !state.standalone ? "renders" : "songs";
+  if ($("sb-tab-songs")) $("sb-tab-songs").setAttribute("aria-selected", String(sbTab === "songs"));
+  if ($("sb-tab-renders")) $("sb-tab-renders").setAttribute("aria-selected", String(sbTab === "renders"));
+  if ($("sb-songs-wrap")) $("sb-songs-wrap").hidden = sbTab !== "songs";
+  if ($("sb-renders-wrap")) $("sb-renders-wrap").hidden = sbTab !== "renders";
+  $("search").placeholder = sbTab === "renders" ? "Search renders..." : "Search songs...";
+}
+if ($("sb-tab-songs")) $("sb-tab-songs").onclick = () => { setSidebarTab("songs"); renderProjects(); };
+if ($("sb-tab-renders")) $("sb-tab-renders").onclick = () => { setSidebarTab("renders"); loadLibrary(); };
+
 function setSidebar(open, { save = true } = {}) {
   state.sidebarOpen = open;
   app.classList.toggle("sb-open", open);
   $("sb-toggle").setAttribute("aria-expanded", String(open));
   if (save) try { localStorage.setItem(LS.sidebar, open ? "1" : "0"); } catch {}
-  requestAnimationFrame(() => { vibe.redraw(); roll?.layout(); });
+  requestAnimationFrame(() => { vibe?.redraw(); roll?.layout(); });
 }
-$("sb-toggle").onclick = () => setSidebar(!state.sidebarOpen);
-$("sb-new").onclick = () => { closeRoll(); vibe.act.newBranch(); state.active = null; refreshRows(); };
+$("sb-toggle").onclick = () => setSidebar(false);
+if ($("sb-rail-open")) $("sb-rail-open").onclick = () => setSidebar(true);
+if ($("sb-rail-search")) $("sb-rail-search").onclick = () => { setSidebar(true); setTimeout(() => $("search").focus(), 140); };
+const startNewSong = () => { closeRoll(); vibe.act.newBranch(); state.active = null; refreshRows(); renderProjects(); };
+$("sb-new").onclick = startNewSong;
+if ($("sb-rail-new")) $("sb-rail-new").onclick = startNewSong;
+
+// Panel resizers (Nornwave PanelResizer: drag to resize, keyboard arrows, double-click resets)
+function loadLayoutWidths() {
+  const saved = loadJSON(LS.layout) || {};
+  const lw = Math.round(Math.min(360, Math.max(200, Number(saved.left) || 252)));
+  const rw = Math.round(Math.min(540, Math.max(300, Number(saved.right) || 380)));
+  app.style.setProperty("--sb-w", `${lw}px`);
+  app.style.setProperty("--as-w", `${rw}px`);
+}
+function saveLayoutWidth(side, val) {
+  const saved = loadJSON(LS.layout) || {};
+  saved[side] = val;
+  saveJSON(LS.layout, saved);
+}
+function bindPanelResizer(handle, cssVar, side, min, max, fallback) {
+  if (!handle) return;
+  const sign = side === "left" ? 1 : -1;
+  const applyW = (w) => {
+    const clamped = Math.round(Math.min(max, Math.max(min, w)));
+    app.style.setProperty(cssVar, `${clamped}px`);
+    handle.setAttribute("aria-valuenow", String(clamped));
+    saveLayoutWidth(side, clamped);
+    requestAnimationFrame(() => { vibe?.redraw(); roll?.layout(); });
+  };
+  handle.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = parseFloat(getComputedStyle(app).getPropertyValue(cssVar)) || fallback;
+    app.classList.add("is-resizing"); handle.classList.add("active");
+    const move = (ev) => applyW(startW + sign * (ev.clientX - startX));
+    const up = () => {
+      app.classList.remove("is-resizing"); handle.classList.remove("active");
+      window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+  });
+  handle.addEventListener("keydown", (e) => {
+    const step = e.key === "ArrowLeft" ? -16 : e.key === "ArrowRight" ? 16 : 0;
+    if (!step) return;
+    e.preventDefault();
+    const cur = parseFloat(getComputedStyle(app).getPropertyValue(cssVar)) || fallback;
+    applyW(cur + sign * step);
+  });
+  handle.addEventListener("dblclick", () => applyW(fallback));
+}
+loadLayoutWidths();
+bindPanelResizer($("resize-left"), "--sb-w", "left", 200, 360, 252);
+bindPanelResizer($("resize-right"), "--as-w", "right", 300, 540, 380);
+
+let vibe = null;
+let assistant = null;
+
+function renderProjects() {
+  const host = $("proj-list"), dots = $("sb-rail-dots");
+  if (!host || !vibe) return;
+  const q = $("search").value.trim().toLowerCase();
+  const list = vibe.projects();
+  host.replaceChildren();
+  if (dots) dots.replaceChildren();
+  const todayStr = new Date().toDateString();
+  let lastGroup = "";
+  let shown = 0;
+  list.forEach((p, i) => {
+    const color = PROJ_COLORS[i % PROJ_COLORS.length];
+    if (dots && i < 10) {
+      const d = btn(`rail-btn${p.active ? " active" : ""}`, "", () => { closeRoll(); vibe.openProject(p.id); });
+      d.dataset.tip = p.title;
+      d.setAttribute("aria-label", p.title);
+      const m = el("span", "rail-dot-mark"); m.style.background = color;
+      d.append(m);
+      dots.append(d);
+    }
+    if (q && !`${p.title} ${p.key} ${p.bpm}`.toLowerCase().includes(q)) return;
+    shown++;
+    const group = (!p.updatedAt || new Date(p.updatedAt).toDateString() === todayStr) ? "Today" : "Earlier";
+    if (group !== lastGroup) { lastGroup = group; host.append(el("div", "proj-group", group)); }
+    const row = el("div", `proj-row${p.active ? " active" : ""}`);
+    row.tabIndex = 0;
+    const dot = el("span", "proj-dot"); dot.style.background = color;
+    const info = el("div", "proj-info");
+    const nameEl = el("span", "proj-name", p.title);
+    const metaParts = [`${p.bpm} BPM`, p.key.replace(/ (\w)/, (m, c) => ` ${c.toUpperCase()}`)];
+    if (p.versionCount > 0) metaParts.push(`${p.versionCount}v`);
+    info.append(nameEl, el("span", "proj-meta", metaParts.join(" · ")));
+    const acts = el("span", "proj-acts");
+    const ren = btn("proj-mini", "✎", (e) => {
+      e.stopPropagation();
+      const field = el("input", "proj-rename");
+      field.value = p.title; field.maxLength = 60;
+      nameEl.replaceWith(field); field.focus(); field.select();
+      let done = false;
+      const finish = (ok) => { if (done) return; done = true; if (ok && field.value.trim()) vibe.renameProject(p.id, field.value); else renderProjects(); };
+      field.onkeydown = (ev) => { if (ev.key === "Enter") { ev.preventDefault(); finish(true); } else if (ev.key === "Escape") { ev.preventDefault(); finish(false); } ev.stopPropagation(); };
+      field.onblur = () => finish(true);
+    });
+    ren.title = "Rename song";
+    const dup = btn("proj-mini", "⧉", (e) => { e.stopPropagation(); closeRoll(); vibe.duplicateProject(p.id); });
+    dup.title = "Duplicate song";
+    const del = btn("proj-mini danger", "✕", (e) => {
+      e.stopPropagation();
+      if (list.length <= 1 && p.layerCount > 0 && !confirm(`Delete "${p.title}" and start a blank song?`)) return;
+      closeRoll(); vibe.deleteProject(p.id);
+    });
+    del.title = "Delete song";
+    acts.append(ren, dup, del);
+    row.append(dot, info, acts);
+    row.onclick = () => { if (!p.active) { closeRoll(); vibe.openProject(p.id); } };
+    row.onkeydown = (e) => { if (e.target === row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); if (!p.active) { closeRoll(); vibe.openProject(p.id); } } };
+    host.append(row);
+  });
+  if (!shown) host.append(el("div", "empty", q ? "No matching songs" : "No songs yet"));
+}
 
 async function startSongs(request) {
   try {
@@ -239,6 +374,7 @@ async function loadLibrary({ append = false } = {}) {
 $("more").onclick = () => loadLibrary({ append: true });
 let searchTimer;
 $("search").oninput = () => {
+  if (sbTab === "songs") { renderProjects(); return; }
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => { state.query = $("search").value.trim(); syncUrl(); loadLibrary(); }, 220);
 };
@@ -1013,13 +1149,15 @@ $("upload-input").onchange = (e) => {
   if (file) assistant.chooseFile(file);
 };
 
-const vibe = createVibe({
+vibe = createVibe({
   onCapabilities: (c) => {
     const was = state.standalone;
     state.stems = Boolean(c?.stems);
     state.standalone = isStandalone(c);
     app.classList.toggle("standalone", state.standalone);
-    assistant.setHint(c?.llm?.ready === false ? LLM_HINT : "",
+    if ($("sb-tabs")) $("sb-tabs").hidden = state.standalone;
+    if (state.standalone && sbTab === "renders") setSidebarTab("songs");
+    assistant?.setHint(c?.llm?.ready === false ? LLM_HINT : "",
       state.standalone ? "Ask anything about the studio or describe a vibe." : "Ask anything about the studio, describe a vibe, or hum a melody.");
     if (state.standalone !== was) loadLibrary(); else refreshRows();
     if (state.drawer) renderDrawer();
@@ -1042,7 +1180,9 @@ const vibe = createVibe({
   composeScore,
   uploadAudio: (file) => uploadAudio(file),
   onTransport: (playing) => { if (playing && player.playing) player.pause(); },
-  onSongChange: () => { followSong(); assistant?.refreshChips(); },
+  onSongChange: () => { followSong(); renderProjects(); assistant?.refreshChips(); },
+  onProjectsChange: () => { renderProjects(); },
+  onProjectSwitch: (pid) => { renderProjects(); assistant?.syncProject(pid); },
   focusProducer: (prefix) => assistant.focusInput(prefix),
   showStudio: () => setStudioView("tracks"),
 });
@@ -1070,6 +1210,20 @@ function findTrack(ref) {
 function appContext() {
   const caps = vibe.caps || {};
   const ctx = {
+    ui: buildUiManifest({
+      mode: state.mode,
+      studioView: state.studioView,
+      theme: document.documentElement.dataset.theme === "dark" ? "dark" : "light",
+      leftOpen: state.sidebarOpen,
+      rightOpen: assistant?.isOpen?.() ?? true,
+      caps,
+      mp4Prefs: vibe.mp4Prefs(),
+      projects: vibe.projects(),
+      versions: vibe.versionsInfo(),
+      chats: assistant?.chatInfo?.() || {},
+      hasAudio: vibe.hasAudio(),
+      hasDraft: vibe.hasDraft(),
+    }),
     view: { sidebarOpen: state.sidebarOpen, pianoRollOpen: state.rollOpen, editingLayerId: state.editingLayerId },
     capabilities: { mode: state.standalone ? "standalone" : caps.mode || "studio", acemusic: caps.acemusic !== false && !state.standalone, cover: Boolean(caps.cover),
       stems: Boolean(caps.stems), lego: Boolean(caps.lego), repaint: Boolean(caps.repaint), sheetsage2: Boolean(caps.sheetsage2), lego_roles: caps.lego_roles || [] },
@@ -1177,9 +1331,91 @@ const actions = {
   pause_track: () => { if (player.playing) player.pause(); return "Paused"; },
   vibe_play: () => vibe.act.play(),
   vibe_stop: () => vibe.act.stop(),
+  export_audio: async ({ format = "mp3", ratio, theme } = {}) => {
+    const f = String(format || "mp3").toLowerCase().replace(/^\./, "");
+    if (f === "mid" || f === "midi") return vibe.act.exportMidi();
+    if (f === "abc" || f === "score") return vibe.act.exportAbc();
+    if (!["wav", "mp3", "m4a", "flac", "mp4"].includes(f)) throw new Error(`Unsupported export format "${format}"`);
+    const opts = {};
+    if (ratio && ["16:9", "1:1", "9:16"].includes(String(ratio))) opts.ratio = String(ratio);
+    if (theme && ["auto", "dark", "light"].includes(String(theme).toLowerCase())) opts.theme = String(theme).toLowerCase();
+    await vibe.exportAudio(f, opts);
+    const extra = f === "mp4" ? ` (${opts.ratio || vibe.mp4Prefs().ratio} · ${opts.theme || vibe.mp4Prefs().theme})` : "";
+    return vibe.lastExport ? `Exported ${vibe.lastExport.name}${extra}` : `Exported ${f.toUpperCase()}${extra}`;
+  },
   export_master: () => vibe.act.exportMaster(),
   export_midi: () => vibe.act.exportMidi(),
   export_abc: () => vibe.act.exportAbc(),
+  manage_project: ({ op = "new", project, title } = {}) => {
+    const kind = String(op || "").toLowerCase();
+    if (kind === "new" || kind === "create") { closeRoll(); state.active = null; refreshRows(); vibe.act.newBranch(title); return `Started "${vibe.ir.title}"`; }
+    if (kind === "open" || kind === "switch") {
+      const p = vibe.findProject(project || title);
+      if (!p) throw new Error(`No saved song matching "${project || title}"`);
+      closeRoll(); vibe.openProject(p.id); return `Opened "${p.title}"`;
+    }
+    if (kind === "rename") {
+      const p = project ? vibe.findProject(project) : { id: vibe.projectId() };
+      if (!p || !title) throw new Error("Give a song name");
+      vibe.renameProject(p.id, title); return `Renamed song to "${title}"`;
+    }
+    if (kind === "duplicate" || kind === "copy") {
+      const p = project ? vibe.findProject(project) : { id: vibe.projectId() };
+      if (!p) throw new Error(`No saved song matching "${project}"`);
+      closeRoll(); vibe.duplicateProject(p.id, { title }); return `Saved copy "${vibe.ir.title}"`;
+    }
+    if (kind === "delete" || kind === "remove") {
+      const p = project ? vibe.findProject(project) : { id: vibe.projectId() };
+      if (!p) throw new Error(`No saved song matching "${project}"`);
+      closeRoll(); vibe.deleteProject(p.id); return "Deleted song";
+    }
+    throw new Error(`Unknown project op "${op}"`);
+  },
+  manage_versions: ({ op = "checkout", v } = {}) => {
+    const kind = String(op || "").toLowerCase();
+    if (kind === "checkout" || kind === "open") return vibe.act.checkout(v);
+    if (kind === "compare") {
+      if (!v) { if (!vibe.toggleAb()) throw new Error("No previous version to compare"); return "Comparing with previous version"; }
+      if (!vibe.startCompare(v)) throw new Error(`Cannot compare with ${v}`);
+      return `Comparing ${v} with ${vibe.versionsInfo().current}`;
+    }
+    if (kind === "exit_compare") { vibe.leaveAb(); return "Exited compare"; }
+    if (kind === "restore") {
+      const c = vibe.restoreVersion(v);
+      if (!c) throw new Error(`No version ${v}`);
+      return `Restored ${v} as ${c.v}`;
+    }
+    throw new Error(`Unknown version op "${op}"`);
+  },
+  mix_action: ({ op, layer } = {}) => {
+    const kind = String(op || "").toLowerCase();
+    if (kind === "reset_mix") return vibe.resetMix() ? "Reset mute and solo" : "Mix already open";
+    if (kind === "clear_solo") return vibe.clearSolo() ? "Cleared solo" : "No solo active";
+    if (kind === "unlock_all") return vibe.unlockAll() ? "Unlocked all layers" : "No layers locked";
+    if (kind === "solo") {
+      const idx = vibe.ir.layers.findIndex((l) => l.id === layer || l.name.toLowerCase() === String(layer || "").toLowerCase() || l.name.toLowerCase().includes(String(layer || "").toLowerCase()));
+      if (idx < 0) throw new Error(`No layer "${layer}"`);
+      vibe.soloLayer(idx); return `Soloed ${vibe.ir.layers[idx].name}`;
+    }
+    if (kind === "mute" || kind === "unmute") return vibe.act.setLayer(layer, { muted: kind === "mute" });
+    throw new Error(`Unknown mix op "${op}"`);
+  },
+  set_ui: ({ mode, view, leftSidebar, rightSidebar, theme } = {}) => {
+    const done = [];
+    if (mode === "vibe" || mode === "studio") { setMode(mode); done.push(`${mode} mode`); }
+    if (view && ["tracks", "piano", "cover"].includes(view)) { setStudioView(view); done.push(`${view} view`); }
+    if (typeof leftSidebar === "boolean") { setSidebar(leftSidebar); done.push(leftSidebar ? "opened songs sidebar" : "collapsed songs sidebar"); }
+    if (typeof rightSidebar === "boolean") { assistant.setOpen(rightSidebar, { focus: false }); done.push(rightSidebar ? "opened Producer" : "collapsed Producer"); }
+    if (theme === "light" || theme === "dark") { toggleTheme(theme); done.push(`${theme} theme`); }
+    return done.length ? done.join(", ") : "UI unchanged";
+  },
+  manage_chat: ({ op = "new", title } = {}) => {
+    const kind = String(op || "").toLowerCase();
+    if (kind === "new") { assistant.newChat({ title }); return "Started new chat"; }
+    if (kind === "rename" && title) { assistant.renameChat(assistant.chatInfo().currentId, title); return `Renamed chat to "${title}"`; }
+    if (kind === "clear") { assistant.clearChat(); return "Cleared chat"; }
+    throw new Error(`Unknown chat op "${op}"`);
+  },
   compose_score_layer: (p = {}) => vibe.act.composeScoreLayer(p),
   render_to_stems: (p = {}) => vibe.act.renderToStems(p),
   jam_to_stems: (p = {}) => vibe.act.jamToStems(p),
@@ -1252,9 +1488,10 @@ const actions = {
   },
 };
 
-var assistant = createAssistant({
+assistant = createAssistant({
   context: appContext,
   song: () => vibe.ir,
+  projectId: () => vibe.projectId(),
   catalog: () => vibe.catalog(),
   applyPatch: (patch) => vibe.applyPatch(patch),
   actions,
@@ -1335,6 +1572,7 @@ window.addEventListener("popstate", () => {
   vibe.applyUrl(initialUrl);
   const savedMode = (() => { try { return localStorage.getItem(LS.mode); } catch { return null; } })();
   setMode(initialUrl.mode === "studio" || initialUrl.view ? "studio" : initialUrl.mode === "vibe" ? "vibe" : savedMode || "vibe", { save: false, sync: false });
+  renderProjects();
   if (initialUrl.view === "piano") toggleRoll(true);
   else if (initialUrl.view === "cover") setStudioView("cover");
   // The General MIDI SoundFont loads in the background (IndexedDB-cached); until then every instrument is synthesized.

@@ -22,7 +22,9 @@ function openBlockKind(text) {
 }
 
 const STORE = "studio.assistant.v1";
+const CHATS_STORE = "studio.chats.v1";
 const OPEN_KEY = "studio.assistant.open";
+const MAX_CHATS = 40;
 const ICON = {
   send: '<svg viewBox="0 0 20 20" width="16" height="16"><path d="M10 15.5V4.5M5 9.5l5-5 5 5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   stop: '<svg viewBox="0 0 20 20" width="14" height="14"><rect x="5" y="5" width="10" height="10" rx="1.5" fill="currentColor"/></svg>',
@@ -37,19 +39,69 @@ const ICON = {
 export function createAssistant(hooks) {
   const app = document.querySelector(".app");
   const log = $("as-log"), input = $("as-input");
-  let data = load();
+  let store = loadStore();
+  let data = activeChat();
   let streaming = null;
   let unread = false;
   let hint = "";   // one quiet line under the greeting, e.g. when no model is configured
   let hello = "Ask anything about the studio, describe a vibe, or hum a melody.";
 
-  function load() {
-    try { const d = JSON.parse(localStorage.getItem(STORE)); if (d?.messages) return d; } catch {}
-    const legacy = (hooks.legacyChat?.() || []).filter((m) => m.content).map((m) => ({ role: m.role, content: m.content, at: m.at, v: m.v,
-      pills: (m.badges || []).map((b) => ({ ok: true, text: b.text })) }));
-    return { messages: legacy.slice(-40) };
+  function makeChat({ title = "New chat", projectId = null, messages = [] } = {}) {
+    const now = Date.now();
+    return { id: `c-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`, title: String(title || "New chat").slice(0, 60), projectId, createdAt: now, updatedAt: now, messages };
   }
-  function save() { try { localStorage.setItem(STORE, JSON.stringify({ messages: data.messages.slice(-80) })); } catch {} }
+  function loadStore() {
+    try {
+      const s = JSON.parse(localStorage.getItem(CHATS_STORE) || "null");
+      if (s && Array.isArray(s.chats) && s.chats.length) {
+        if (!s.projectChats || typeof s.projectChats !== "object") s.projectChats = {};
+        if (!s.chats.some((c) => c.id === s.activeId)) s.activeId = s.chats[0].id;
+        return s;
+      }
+    } catch {}
+    // One-time seamless migration from single-chat studio.assistant.v1
+    let msgs = [];
+    try { const d = JSON.parse(localStorage.getItem(STORE) || "null"); if (Array.isArray(d?.messages)) msgs = d.messages; } catch {}
+    if (!msgs.length) {
+      msgs = (hooks.legacyChat?.() || []).filter((m) => m.content).map((m) => ({
+        role: m.role, content: m.content, at: m.at, v: m.v,
+        pills: (m.badges || []).map((b) => ({ ok: true, text: b.text })),
+      })).slice(-40);
+    }
+    const pid = hooks.projectId?.() || null;
+    const songTitle = hooks.song?.()?.title;
+    const first = makeChat({ title: songTitle && songTitle !== "Untitled Vibe" ? `${songTitle} chat` : "Producer", projectId: pid, messages: msgs });
+    return { activeId: first.id, projectChats: pid ? { [pid]: first.id } : {}, chats: [first] };
+  }
+  function activeChat() {
+    let c = store.chats.find((x) => x.id === store.activeId);
+    if (!c) { c = store.chats[0] || makeChat({ title: "Producer", projectId: hooks.projectId?.() || null }); if (!store.chats.length) store.chats.push(c); store.activeId = c.id; }
+    return c;
+  }
+  function save() {
+    data.messages = data.messages.slice(-80);
+    data.updatedAt = Date.now();
+    const pid = hooks.projectId?.();
+    if (pid && !data.projectId) data.projectId = pid;
+    if (pid) store.projectChats[pid] = data.id;
+    store.chats.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    if (store.chats.length > MAX_CHATS) store.chats = store.chats.slice(0, MAX_CHATS);
+    try { localStorage.setItem(CHATS_STORE, JSON.stringify(store)); } catch {}
+    syncChatHeader();
+  }
+  function syncChatHeader() {
+    const nm = $("as-chat-name");
+    if (nm) nm.textContent = data?.title || "Producer";
+  }
+  function relChatTime(at) {
+    if (!at) return "";
+    const sec = Math.max(0, Math.round((Date.now() - at) / 1000));
+    if (sec < 45) return "Just now";
+    if (sec < 3600) return `${Math.round(sec / 60)}m ago`;
+    if (sec < 86400) return `${Math.round(sec / 3600)}h ago`;
+    if (sec < 172800) return "Yesterday";
+    return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
 
   // ---------- open / closed, the live tile
   function setOpen(open, { focus = true } = {}) {
@@ -244,6 +296,10 @@ export function createAssistant(hooks) {
     if (!text || streaming) return;
     if (!isOpen()) setOpen(true, { focus: false });
     input.value = ""; autoSize();
+    if (!data.messages.length && (!data.title || data.title === "New chat" || data.title === "Producer")) {
+      data.title = text.replace(/\s+/g, " ").slice(0, 42);
+      syncChatHeader();
+    }
     data.messages.push({ role: "user", content: text, at: Date.now() });
     const reply = { role: "assistant", content: "", at: Date.now(), pills: [], traces: [], lang: isRu(text) ? "ru" : "en", phase: "thinking" };
     data.messages.push(reply);
@@ -458,10 +514,108 @@ export function createAssistant(hooks) {
   }
   function autoSize() { input.style.height = "auto"; input.style.height = `${Math.min(160, input.scrollHeight + 2)}px`; }
 
-  function newChat() {
+  function newChat({ title = null, projectId = null, focus = true } = {}) {
     streaming?.abort();
-    data = { messages: [] }; save(); render();
-    input.focus();
+    const pid = projectId ?? hooks.projectId?.() ?? null;
+    const songTitle = hooks.song?.()?.title;
+    const label = title || (songTitle && songTitle !== "Untitled Vibe" ? `${songTitle} chat` : "New chat");
+    const c = makeChat({ title: label, projectId: pid });
+    store.chats.unshift(c);
+    store.activeId = c.id;
+    if (pid) store.projectChats[pid] = c.id;
+    data = c;
+    save(); render();
+    if (focus) input.focus();
+    return c;
+  }
+  function selectChat(id) {
+    const c = store.chats.find((x) => x.id === id);
+    if (!c) return false;
+    streaming?.abort();
+    store.activeId = c.id;
+    data = c;
+    const pid = hooks.projectId?.();
+    if (pid) store.projectChats[pid] = c.id;
+    try { localStorage.setItem(CHATS_STORE, JSON.stringify(store)); } catch {}
+    syncChatHeader(); render();
+    return true;
+  }
+  function renameChat(id, title) {
+    const c = store.chats.find((x) => x.id === id);
+    const clean = String(title || "").trim().slice(0, 60);
+    if (!c || !clean) return false;
+    c.title = clean;
+    try { localStorage.setItem(CHATS_STORE, JSON.stringify(store)); } catch {}
+    syncChatHeader();
+    return true;
+  }
+  function clearChat(id = data.id) {
+    const c = store.chats.find((x) => x.id === id);
+    if (!c) return false;
+    if (c.id === data.id) streaming?.abort();
+    c.messages = [];
+    c.updatedAt = Date.now();
+    try { localStorage.setItem(CHATS_STORE, JSON.stringify(store)); } catch {}
+    if (c.id === data.id) render();
+    return true;
+  }
+  function deleteChat(id) {
+    const idx = store.chats.findIndex((x) => x.id === id);
+    if (idx < 0) return false;
+    if (store.chats.length <= 1) { clearChat(id); return true; }
+    if (id === data.id) streaming?.abort();
+    store.chats.splice(idx, 1);
+    for (const [k, v] of Object.entries(store.projectChats)) if (v === id) delete store.projectChats[k];
+    if (store.activeId === id) { store.activeId = store.chats[0].id; data = store.chats[0]; }
+    try { localStorage.setItem(CHATS_STORE, JSON.stringify(store)); } catch {}
+    syncChatHeader(); render();
+    return true;
+  }
+  function syncProject(projectId) {
+    if (!projectId || streaming) return;
+    const mapped = store.projectChats[projectId];
+    if (mapped && mapped !== data.id && store.chats.some((c) => c.id === mapped)) {
+      selectChat(mapped);
+    }
+  }
+  function openChatPop() {
+    const pop = $("chat-pop"), list = $("chat-pop-list");
+    if (!pop || !list) return;
+    const renderList = () => {
+      list.replaceChildren();
+      for (const c of store.chats) {
+        const row = el("div", `chat-row${c.id === data.id ? " active" : ""}`);
+        const info = el("div", "proj-info");
+        const nameSpan = el("span", "proj-name", c.title || "New chat");
+        const meta = el("span", "proj-meta", `${c.messages.length} ${c.messages.length === 1 ? "msg" : "msgs"}${c.updatedAt ? ` · ${relChatTime(c.updatedAt)}` : ""}`);
+        info.append(nameSpan, meta);
+        const acts = el("span", "chat-row-acts");
+        const ren = btn("proj-mini", "✎", (e) => {
+          e.stopPropagation();
+          const field = el("input", "proj-rename");
+          field.value = c.title || ""; field.maxLength = 60;
+          nameSpan.replaceWith(field); field.focus(); field.select();
+          let done = false;
+          const finish = (ok) => { if (done) return; done = true; if (ok && field.value.trim()) renameChat(c.id, field.value); renderList(); };
+          field.onkeydown = (ev) => { if (ev.key === "Enter") { ev.preventDefault(); finish(true); } else if (ev.key === "Escape") { ev.preventDefault(); finish(false); } ev.stopPropagation(); };
+          field.onblur = () => finish(true);
+        });
+        ren.title = "Rename chat";
+        const clr = btn("proj-mini", "⌫", (e) => { e.stopPropagation(); clearChat(c.id); renderList(); hooks.toast?.("Chat cleared"); });
+        clr.title = "Clear messages";
+        const del = btn("proj-mini danger", "✕", (e) => { e.stopPropagation(); deleteChat(c.id); renderList(); });
+        del.title = "Delete chat";
+        acts.append(ren, clr, del);
+        row.append(info, acts);
+        row.onclick = () => { selectChat(c.id); pop.hidePopover(); };
+        list.append(row);
+      }
+    };
+    renderList();
+    pop.showPopover();
+    const a = $("as-chat-pick").getBoundingClientRect();
+    pop.style.left = `${Math.max(12, Math.min(a.left, innerWidth - pop.offsetWidth - 12))}px`;
+    pop.style.top = `${a.bottom + 6}px`;
   }
 
   // A message from elsewhere in the app (a Lego or Repaint result, a hum), shown as the assistant's.
@@ -627,10 +781,13 @@ export function createAssistant(hooks) {
   input.addEventListener("input", autoSize);
   input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(input.value); } });
   $("as-send").onclick = () => (streaming ? streaming.abort() : send(input.value));
-  $("as-new").onclick = newChat;
+  $("as-new").onclick = () => newChat();
   $("as-rail-new").onclick = () => { setOpen(true); newChat(); };
   $("as-close").onclick = () => setOpen(false);
   $("as-rail-tile").onclick = () => setOpen(!isOpen());
+  if ($("as-chat-pick")) $("as-chat-pick").onclick = openChatPop;
+  if ($("chat-pop-new")) $("chat-pop-new").onclick = () => { $("chat-pop").hidePopover(); newChat(); };
+  if ($("as-rail-hist")) $("as-rail-hist").onclick = () => { setOpen(true, { focus: false }); setTimeout(openChatPop, 180); };
   document.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "j") { e.preventDefault(); setOpen(!isOpen()); }
     else if (e.key === "Escape" && hum.rec) cancelRecording();
@@ -638,7 +795,7 @@ export function createAssistant(hooks) {
 
   const stored = localStorage.getItem(OPEN_KEY);
   setOpen(stored == null ? true : stored === "1", { focus: false });
-  setSending(false); render(); tile();
+  syncChatHeader(); setSending(false); render(); tile();
 
   function setHint(text, greeting = null) {
     const next = String(text || "");
@@ -655,5 +812,11 @@ export function createAssistant(hooks) {
     requestAnimationFrame(() => { input.focus(); input.setSelectionRange(input.value.length, input.value.length); });
   }
 
-  return { send, note, setOpen, isOpen, setHint, focusInput, refreshChips: () => {}, startHum: startRecording, humFile: processHum, chooseFile: chooseDrop, newChat, get messages() { return data.messages; } };
+  return {
+    send, note, setOpen, isOpen, setHint, focusInput, refreshChips: () => {}, startHum: startRecording, humFile: processHum, chooseFile: chooseDrop,
+    newChat, selectChat, renameChat, clearChat, deleteChat, syncProject, openChatPop,
+    chatInfo: () => ({ currentId: data.id, currentTitle: data.title, total: store.chats.length }),
+    listChats: () => store.chats.map((c) => ({ id: c.id, title: c.title, count: c.messages.length, active: c.id === data.id })),
+    get messages() { return data.messages; },
+  };
 }

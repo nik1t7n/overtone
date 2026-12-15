@@ -12,7 +12,7 @@ import { DrumMachine, DRUM_KITS, DRUM_KIT_MAP, DRUM_VOICES } from "./drums.js";
 import {
   VibeHistory, applyPatch, normalize, createSong, isDrums, isStem, meterBeats, totalBeats, timelineBeats, sectionSpans,
   songIrToAbc, songIrToCaption, songSeconds, keyToKeyscale, patchSummary, keyParts, findSection,
-  scoreToLayerNotes, richestVoice, partSections, totalBars,
+  scoreToLayerNotes, richestVoice, partSections, totalBars, diffSongs,
 } from "./song_ir.js";
 import { KEY_NAMES } from "./presets.js";
 import { STARTERS, buildStarter } from "./starters.js";
@@ -262,7 +262,8 @@ export function createVibe(hooks) {
     return c;
   }
 
-  // Back from the Before preview to the song itself (before any edit reads `ir`). True when it was comparing.
+  // Any-to-any version compare: while comparing, `ab` holds both the live head (`ab.head`) and the compared version
+  // (`ab.otherIr`). Flipping `ab.side` ("other" | "head") swaps what plays live without stopping transport.
   function leaveAb() {
     if (!ab) return false;
     ir = ab.head; ab = null;
@@ -270,20 +271,40 @@ export function createVibe(hooks) {
     return true;
   }
   const beforeCommit = () => { const c = history.commitOf(history.version); return c?.parent ? history.commitOf(c.parent) : null; };
-  // Flip between the version before and this one without touching the transport: the scheduler reads the new song
-  // on its next tick, the bus follows, the views redraw.
-  function toggleAb(side = null) {
-    const want = side || (ab ? "head" : "before");
-    if (want === "before") {
-      const p = ab ? null : beforeCommit();
-      if (!p) return false;
-      ab = { head: ir, v: p.v };
-      ir = normalize(structuredClone(p.ir));
-    } else if (!ab) return false;
-    else { ir = ab.head; ab = null; }
+  function startCompare(otherV) {
+    const target = history.commitOf(otherV);
+    if (!target || otherV === history.version) return false;
+    const baseIr = ab ? ab.head : ir;
+    const baseV = history.version || "Now";
+    const otherIr = normalize(structuredClone(target.ir));
+    const diff = diffSongs(otherIr, baseIr);
+    ab = { head: baseIr, baseV, otherV, otherIr, side: "other", diff };
+    ir = otherIr;
     engine.setSong(ir); sound.setBus(ir.bus); applyLoop();
     render();
     return true;
+  }
+  function toggleAb(side = null) {
+    if (!ab) {
+      const p = beforeCommit();
+      if (!p) return false;
+      return startCompare(p.v);
+    }
+    const want = side || (ab.side === "other" ? "head" : "other");
+    ab.side = want === "head" ? "head" : "other";
+    ir = ab.side === "head" ? ab.head : ab.otherIr;
+    engine.setSong(ir); sound.setBus(ir.bus); applyLoop();
+    render();
+    return true;
+  }
+  function relTime(at) {
+    if (!at) return "";
+    const sec = Math.max(0, Math.round((Date.now() - at) / 1000));
+    if (sec < 45) return "Just now";
+    if (sec < 3600) return `${Math.round(sec / 60)}m ago`;
+    if (sec < 86400) return `${Math.round(sec / 3600)}h ago`;
+    if (sec < 172800) return "Yesterday";
+    return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
   }
 
   function editLayer(id, fn, commitMessage = null) {
@@ -317,33 +338,61 @@ export function createVibe(hooks) {
       if (hasAudio && !engine.playing && !(engine.beat > 0)) tm.textContent = "0:00";
     }
     const ver = $("vb-ver");
-    const vLabel = history.version || history.branchLabel(history.branch);
-    ver.dataset.tip = vLabel ? `Song settings · ${vLabel}` : "Song settings";
-    ver.title = "";
+    if (ver) { ver.dataset.tip = "Song settings"; ver.title = ""; }
     renderRenderStatus();
+    hooks.onProjectsChange?.();
   }
 
-  // ---------- song settings & versions popover: BPM/Key (in HTML header) + branches, versions, stems, mix, Fork, New, Legacy
+  // ---------- Version History popover (#ver-btn -> #ver-pop): human timeline, 1-click listen & any-to-any Compare
+  const verPop = $("ver-pop");
+  const verPopList = $("ver-pop-list");
+  function openVersionPop() {
+    const commits = [...history.log()].reverse();
+    if (!commits.length) return;
+    verPopList.replaceChildren();
+    for (let i = 0; i < commits.length; i++) {
+      const c = commits[i];
+      const prev = commits[i + 1] || null;
+      const isCur = c.v === history.version;
+      const isCmp = ab?.otherV === c.v;
+      const row = el("div", `ver-row${isCur ? " current" : ""}${isCmp ? " comparing" : ""}`);
+      row.tabIndex = 0;
+      const diffTxt = prev ? diffSongs(prev.ir, c.ir).summary : `${c.ir.layers?.length || 0} layers · ${c.ir.bpm} BPM`;
+      const metaParts = [relTime(c.at), diffTxt].filter(Boolean).join(" · ");
+      const info = el("div", "ver-info");
+      info.append(el("span", "ver-msg", c.message || "Update"), el("span", "ver-sub", metaParts));
+      row.append(el("span", "ver-num", c.v), info);
+      if (isCur) {
+        row.append(el("span", "ver-now", "Now"));
+      } else {
+        const cmp = btn("ver-cmp", isCmp ? "Comparing" : "Compare", (e) => {
+          e.stopPropagation();
+          verPop.hidePopover();
+          if (isCmp) { leaveAb(); render(); }
+          else startCompare(c.v);
+        });
+        row.append(cmp);
+      }
+      row.onclick = () => {
+        verPop.hidePopover();
+        if (isCur) { if (leaveAb()) render(); return; }
+        checkout(history.branch, c.v);
+        hooks.toast(`Switched to ${c.v} - ${c.message || "Update"}`);
+      };
+      verPopList.append(row);
+    }
+    verPop.showPopover();
+    const a = $("ver-btn").getBoundingClientRect();
+    verPop.style.left = `${Math.max(12, Math.min(a.left, innerWidth - verPop.offsetWidth - 12))}px`;
+    verPop.style.top = `${a.bottom + 6}px`;
+  }
+
+  // ---------- Song settings popover (#vb-ver): BPM, Key, Stems/Mix (if studio audio), Legacy UI - zero git jargon
   const verMenu = $("vb-vermenu");
   const verBody = $("vb-vermenu-body");
   function openVersionMenu() {
     verBody.replaceChildren();
     const section = (label) => verBody.append(el("div", "vb-menu-cat", label));
-    if (history.branches.length > 1) {
-      section("Branch");
-      for (const b of history.branches) verBody.append(menuItem(history.branchLabel(b), b === history.branch, () => { verMenu.hidePopover(); checkout(b, null); }));
-    }
-    const commits = [...history.log()].reverse();
-    if (commits.length) {
-      section("Versions");
-      const list = el("div", "vb-vers");
-      for (const c of commits) {
-        const b = menuItem("", c.v === history.version, () => { verMenu.hidePopover(); checkout(history.branch, c.v); });
-        b.append(el("b", "", c.v), el("span", "", c.message));
-        list.append(b);
-      }
-      verBody.append(list);
-    }
     const r = renderOf();
     if (r?.status === "complete") {
       section("Studio track");
@@ -372,19 +421,77 @@ export function createVibe(hooks) {
       verBody.append(seg);
     }
     const row = el("div", "vb-menu-row vb-menu-foot");
-    const fork = btn("btn", "Fork", () => { verMenu.hidePopover(); forkBranch(); });
-    fork.disabled = !history.version;
+    const dup = btn("btn", "Save copy", () => { verMenu.hidePopover(); duplicateProject(history.branch); });
+    dup.disabled = !ir.layers.length;
     const legacy = el("a", "vb-legacy-link", "Legacy UI");
     legacy.href = "/legacy";
-    row.append(fork, btn("btn", "New project", () => { verMenu.hidePopover(); newProject(); }), legacy);
+    row.append(dup, legacy);
     verBody.append(row);
     verMenu.showPopover();
     const a = $("vb-ver").getBoundingClientRect();
     verMenu.style.left = `${Math.max(12, Math.min(a.right - verMenu.offsetWidth, innerWidth - verMenu.offsetWidth - 12))}px`;
     verMenu.style.top = `${a.bottom + 6}px`;
-    verBody.querySelector('.vb-vers [aria-pressed="true"]')?.scrollIntoView({ block: "nearest" });
   }
-  function forkBranch() { const name = history.fork(); history.save(); render(); hooks.syncUrl(); hooks.toast(`${name.replace("fork-", "Fork ")} ready - changes now land here`); return name; }
+  function forkBranch() { return duplicateProject(history.branch); }
+  function openProject(id) {
+    leaveAb();
+    engine.stop(); engine.pos = 0; loopId = null; engine.loop = null;
+    history.checkout(id, null);
+    ir = history.working; engine.setSong(ir);
+    render(); hooks.syncUrl(); hooks.onProjectSwitch?.(history.branch);
+    return history.branchLabel(history.branch);
+  }
+  function renameProject(id, title) {
+    const ok = history.renameProject(id, title);
+    if (!ok) return false;
+    if (id === history.branch) {
+      if (ab) ab.head.title = title;
+      ir.title = title;
+      render();
+    } else {
+      hooks.onProjectsChange?.();
+    }
+    return true;
+  }
+  function duplicateProject(id, { fromV = null, title = null } = {}) {
+    leaveAb();
+    engine.stop(); engine.pos = 0; loopId = null; engine.loop = null;
+    const newId = history.duplicateProject(id, { fromV, title });
+    if (!newId) return null;
+    ir = history.working; engine.setSong(ir);
+    render(); hooks.syncUrl(); hooks.onProjectSwitch?.(newId);
+    hooks.toast(`Saved "${ir.title}" to your songs`);
+    return newId;
+  }
+  function deleteProject(id) {
+    leaveAb();
+    const wasActive = id === history.branch;
+    const name = history.branchLabel(id);
+    if (wasActive) { engine.stop(); engine.pos = 0; loopId = null; engine.loop = null; }
+    history.deleteProject(id);
+    ir = history.working; engine.setSong(ir);
+    render(); hooks.syncUrl();
+    if (wasActive) hooks.onProjectSwitch?.(history.branch);
+    hooks.toast(`Deleted "${name}"`);
+    return true;
+  }
+  function restoreVersion(v) {
+    leaveAb();
+    const c = history.restoreVersion(v);
+    if (!c) return null;
+    ir = history.working; engine.setSong(ir); sound.setBus(ir.bus); applyLoop();
+    render(); hooks.syncUrl(); hooks.onSongChange?.();
+    hooks.toast(`Restored ${v} as ${c.v}`);
+    return c;
+  }
+  function findProject(ref) {
+    const q = String(ref || "").trim().toLowerCase();
+    if (!q) return null;
+    const list = history.projects();
+    return list.find((p) => p.id.toLowerCase() === q)
+      || list.find((p) => p.title.toLowerCase() === q)
+      || list.find((p) => p.title.toLowerCase().includes(q));
+  }
   // Start by hand: the first unlocked melodic layer, or a new empty Piano layer, opens in the Piano Roll.
   function drawNotes() {
     leaveAb();
@@ -400,13 +507,13 @@ export function createVibe(hooks) {
     hooks.openLayerInRoll(structuredClone(l), structuredClone(ir));
   }
 
-  // A clean canvas: a new branch when there is work to keep, otherwise a reset.
+  // A clean canvas: always opens a fresh saved song in the left sidebar without wiping prior songs.
   function startCanvas(title) {
     leaveAb();
     engine.stop(); engine.pos = 0; loopId = null; engine.loop = null;
-    if (ir.layers.length) history.newBranch(String(title || "New idea").slice(0, 28));
-    else history.reset();
-    ir = history.working; engine.setSong(ir); render(); hooks.syncUrl();
+    if (ir.layers.length || history.version) history.newBranch(String(title || "Untitled Song").slice(0, 48));
+    else if (title) history.renameProject(history.branch, String(title).slice(0, 48));
+    ir = history.working; engine.setSong(ir); render(); hooks.syncUrl(); hooks.onProjectSwitch?.(history.branch);
   }
 
   function newProject() {
@@ -1205,16 +1312,27 @@ export function createVibe(hooks) {
     starterPop.style.top = `${r.bottom + 6}px`;
   }
 
-  // ---------- A/B pill: Before | vN, only when this version has one before it
+  // ---------- Version pill (v12 ▾) + Any-to-Any Compare banner
   function renderAb() {
-    const seg = $("ab-seg");
-    const p = ab ? history.commitOf(ab.v) : beforeCommit();
-    seg.hidden = !p;
-    if (!p) return;
-    const [a, b] = seg.querySelectorAll("button");
-    b.textContent = history.version || "Now";
-    a.setAttribute("aria-pressed", String(Boolean(ab)));
-    b.setAttribute("aria-pressed", String(!ab));
+    const vBtn = $("ver-btn"), vLbl = $("ver-label");
+    const log = history.log();
+    const curV = history.version;
+    if (vBtn) {
+      vBtn.hidden = !log.length;
+      vBtn.classList.toggle("comparing", Boolean(ab));
+      if (vLbl) vLbl.textContent = ab ? `${ab.otherV} ↔ ${ab.baseV}` : (curV || "v1");
+    }
+    const bar = $("cmp-bar");
+    if (!bar) return;
+    bar.hidden = !ab;
+    if (!ab) return;
+    const aBtn = $("cmp-a"), bBtn = $("cmp-b");
+    aBtn.textContent = ab.otherV;
+    bBtn.textContent = ab.baseV;
+    aBtn.setAttribute("aria-pressed", String(ab.side === "other"));
+    bBtn.setAttribute("aria-pressed", String(ab.side === "head"));
+    $("cmp-diff").textContent = ab.diff?.summary || "";
+    $("cmp-restore").textContent = `Restore ${ab.otherV}`;
   }
 
   // ---------- master bus strip (Studio · Tracks): drag for instant sound, release commits set_bus
@@ -1228,11 +1346,14 @@ export function createVibe(hooks) {
     renderSoundFont();
   }
   function renderSoundFont() {
-    const dot = $("sf-dot"); if (!dot) return;
     const st = sound.soundFontStatus();
-    dot.dataset.state = st.ready ? "ready" : st.loading ? "loading" : "synth";
-    dot.dataset.tip = st.ready ? st.name || "SoundFont" : st.loading ? "Loading SoundFont..." : "Synth";
-    dot.setAttribute("aria-label", dot.dataset.tip);
+    const state = st.ready ? "ready" : st.loading ? "loading" : "synth";
+    const label = st.ready ? st.name || "SoundFont" : st.loading ? "Loading SoundFont..." : "Synth";
+    const dot = $("sf-dot");
+    if (dot) { dot.dataset.state = state; dot.dataset.tip = label; dot.setAttribute("aria-label", label); }
+    const pill = $("sb-sf-pill"), nm = $("sb-sf-name");
+    if (pill) { pill.dataset.state = state; pill.dataset.tip = st.ready ? `SoundFont loaded: ${label}` : label; }
+    if (nm) nm.textContent = st.ready ? label.replace(/\.sf[23]$/i, "").replace(/[-_]+/g, " ") : st.loading ? "Loading..." : "Synth";
   }
   for (const input of document.querySelectorAll("#dsp-strip input[data-bus]")) {
     const k = input.dataset.bus;
@@ -1249,7 +1370,12 @@ export function createVibe(hooks) {
     };
   }
 
-  $("ab-seg").onclick = (e) => { const b = e.target.closest("button"); if (b) toggleAb(b.dataset.take === "before" ? "before" : "head"); };
+  if ($("ver-btn")) $("ver-btn").onclick = openVersionPop;
+  if ($("cmp-a")) $("cmp-a").onclick = () => toggleAb("other");
+  if ($("cmp-b")) $("cmp-b").onclick = () => toggleAb("head");
+  if ($("cmp-restore")) $("cmp-restore").onclick = () => { if (ab) restoreVersion(ab.otherV); };
+  if ($("cmp-copy")) $("cmp-copy").onclick = () => { if (ab) duplicateProject(history.branch, { fromV: ab.otherV, title: `${ab.head.title || "Song"} (${ab.otherV})` }); };
+  if ($("cmp-close")) $("cmp-close").onclick = () => { if (leaveAb()) render(); };
   $("vv-title").onchange = () => {
     const t = $("vv-title").value.trim().slice(0, 60);
     if (!t || t === (ab ? ab.head.title : ir.title)) { $("vv-title").value = ir.title; return; }
@@ -2627,7 +2753,7 @@ export function createVibe(hooks) {
     const spb = 60 / ir.bpm, r = renderOf();
     return {
       title: ir.title, bpm: ir.bpm, key: ir.key, meter: ir.meter, lyrics: ir.lyrics.trim() ? `${ir.lyrics.trim().length} chars` : "none",
-      branch: history.branchLabel(history.branch), version: history.version,
+      project: history.branchLabel(history.branch), version: history.version,
       versions: history.log().slice(-12).map((c) => `${c.v}: ${c.message}`),
       sections: sectionSpans(ir).map((x) => ({ id: x.id, name: x.name, startSec: +(x.start * spb).toFixed(1), endSec: +(x.end * spb).toFixed(1) })),
       lengthSec: +(timelineBeats(ir) * spb).toFixed(1),
@@ -2727,6 +2853,24 @@ export function createVibe(hooks) {
     soloLayer(index, opts) { const l = ir.layers[index]; if (!l) return false; toggleSoloLayer(l.id, opts); return true; },
     clearSolo,
     resetMix,
+    unlockAll,
+    projects: () => history.projects(),
+    projectId: () => history.branch,
+    openProject,
+    renameProject,
+    duplicateProject,
+    deleteProject,
+    findProject,
+    startCompare,
+    restoreVersion,
+    versionsInfo: () => {
+      const log = history.log();
+      return { current: history.version, latest: log[log.length - 1]?.v || null, total: log.length, comparing: ab ? `${ab.otherV} vs ${ab.baseV}` : null };
+    },
+    exportAudio,
+    mp4Prefs: loadMp4Prefs,
+    hasAudio: canWav,
+    hasDraft,
     redraw() { drawClips(); if (ir.layers.length) renderWave(); drawPlayhead(engine.pos); },
     // A/B: flip between this version and the one before it (side "before" | "head"); false when there is none.
     toggleAb: (side) => toggleAb(side),
