@@ -26,8 +26,10 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -172,9 +174,23 @@ def soundfont_info():
     return {"ready": True, "name": os.path.basename(path), "bytes": os.path.getsize(path)}
 
 
+EXPORT_FORMATS = {
+    "mp3": ("audio/mpeg", "mp3"),
+    "m4a": ("audio/mp4", "m4a"),
+    "flac": ("audio/flac", "flac"),
+    "mp4": ("video/mp4", "mp4"),
+}
+MAX_EXPORT_BYTES = 160 * 1024 * 1024
+
+
+def export_info():
+    has_ffmpeg = shutil.which("ffmpeg") is not None
+    return {"ffmpeg": has_ffmpeg, "formats": ["wav", "mp3", "m4a", "flac", "mp4"] if has_ffmpeg else ["wav"]}
+
+
 def capabilities(settings):
     """What the studio can do right now; standalone when no backend answers."""
-    local = {"llm": llm.provider_info(), "soundfont": soundfont_info()}
+    local = {"llm": llm.provider_info(), "soundfont": soundfont_info(), "export": export_info()}
     up = settings.upstream
     if up is None:
         return {**STANDALONE_CAPABILITIES, **local, "mode": "standalone"}
@@ -317,6 +333,80 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
         self._send_bytes(200, data, ctype, [("ETag", etag), ("Cache-Control", cache_ctrl)])
 
     # ------------------------------------------------------------ SoundFont
+    def _export_transcode(self):
+        qs = urllib.parse.parse_qs(self.path.partition("?")[2])
+        fmt = (qs.get("format") or [""])[0].strip().lower()
+        if fmt not in EXPORT_FORMATS:
+            self._drain_body()
+            self._send_json(400, {"error": f"unsupported format: {fmt}"})
+            return
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self._drain_body()
+            self._send_json(503, {"error": "ffmpeg is not installed on this machine"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = 0
+        if length <= 44 or length > MAX_EXPORT_BYTES:
+            self._drain_body()
+            self._send_json(400, {"error": "audio payload missing or too large"})
+            return
+        body = self.rfile.read(length)
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        cover_png = None
+        wav_bytes = body
+        if ctype.startswith("application/x-overtone-video"):
+            if len(body) < 8:
+                self._send_json(400, {"error": "malformed video payload"})
+                return
+            png_len = struct.unpack(">I", body[:4])[0]
+            if png_len > len(body) - 48:
+                self._send_json(400, {"error": "malformed cover header"})
+                return
+            cover_png = body[4:4 + png_len] if png_len > 0 else None
+            wav_bytes = body[4 + png_len:]
+        mime, ext = EXPORT_FORMATS[fmt]
+        with tempfile.TemporaryDirectory(prefix="overtone-export-") as tmp:
+            in_wav = os.path.join(tmp, "in.wav")
+            out_path = os.path.join(tmp, f"out.{ext}")
+            with open(in_wav, "wb") as fh:
+                fh.write(wav_bytes)
+            if fmt == "mp3":
+                cmd = [ffmpeg, "-y", "-i", in_wav, "-c:a", "libmp3lame", "-b:a", "320k", out_path]
+            elif fmt == "m4a":
+                cmd = [ffmpeg, "-y", "-i", in_wav, "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", out_path]
+            elif fmt == "flac":
+                cmd = [ffmpeg, "-y", "-i", in_wav, "-c:a", "flac", "-compression_level", "5", out_path]
+            else:
+                if cover_png:
+                    cover_path = os.path.join(tmp, "cover.png")
+                    with open(cover_path, "wb") as fh:
+                        fh.write(cover_png)
+                    v_in = ["-loop", "1", "-framerate", "1", "-i", cover_path]
+                else:
+                    v_in = ["-f", "lavfi", "-i", "color=c=0x0b0e12:s=1280x720:r=1"]
+                cmd = [
+                    ffmpeg, "-y", *v_in, "-i", in_wav,
+                    "-c:v", "libx264", "-tune", "stillimage", "-preset", "ultrafast",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k",
+                    "-shortest", "-movflags", "+faststart", out_path,
+                ]
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            if proc.returncode != 0 or not os.path.isfile(out_path):
+                err = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or ["ffmpeg failed"]
+                self._send_json(500, {"error": f"transcode failed: {err[0]}"})
+                return
+            with open(out_path, "rb") as fh:
+                out_bytes = fh.read()
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(out_bytes)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(out_bytes)
+
     def _serve_soundfont(self):
         path = find_soundfont()
         if not path:
@@ -426,6 +516,9 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
         try:
             if self.command == "POST" and path == "/api/vibe/chat":
                 self._vibe_chat()
+                return
+            if self.command == "POST" and path == "/api/export/transcode":
+                self._export_transcode()
                 return
             if self.command in ("GET", "HEAD"):
                 static = self._static_file()

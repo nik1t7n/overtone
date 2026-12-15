@@ -2,6 +2,7 @@
 // kits + Demucs studio stems), git-style versions, the studio render, Lego / Repaint audio layers and the master
 // WAV export. The chat lives in the app-level Assistant (assistant.js), which drives this through the returned API.
 import { sound, SoundEngine, INSTRUMENTS, INSTRUMENT_MAP, INSTRUMENT_CATEGORIES, normalizeInstrument } from "./sound.js";
+import { MasterBus, makeImpulse, normalizeBus } from "./dsp.js";
 import { splitStems, ensureStem, loadedStem, encodeWav, download, stemCapabilities, isStandalone } from "./stems.js";
 import { api } from "./api.js";
 import { fromABC } from "./abc.js";
@@ -1554,56 +1555,395 @@ export function createVibe(hooks) {
 
   function ensureLoaded() { loadStems(ir.layers.filter(isStem).map((l) => l.stemUrl)); }
 
-  // ---------- master export
-  // The whole timeline rendered offline with today's mute, solo, volume and source switch, through a second copy
-  // of the live sound graph. Export Master writes it as WAV; Lego and Repaint can send it as their source.
-  async function renderMix({ lead = 0.05, tail = 2.5 } = {}) {
+  // ---------- master export (parallel O(T) chunked renderer + SF2 + cached buffer + WAV/MP3/M4A/FLAC/MP4)
+  const DUCK_PAD_IDS = new Set(["juno", "strings", "choir", "synthbrass"]);
+  const isDuckInstrument = (id) => {
+    const n = normalizeInstrument(id);
+    return INSTRUMENT_MAP[n]?.category === "bass" || DUCK_PAD_IDS.has(n);
+  };
+  let renderedMixCache = null; // { key, buffer, wav }
+  let exportLabel = "";
+
+  const renderCacheKey = (lead, tail) => {
+    const sf = sound.soundFontStatus?.() || {};
+    return `${mixSignature()}|${JSON.stringify(ir.bus || {})}|${sf.ready ? sf.name || "sf" : "synth"}|${lead}|${tail}`;
+  };
+
+  async function renderMix({ lead = 0.05, tail = 2.5, onProgress = null } = {}) {
     await sound.preload().catch(() => {});
+    const key = renderCacheKey(lead, tail);
+    if (renderedMixCache?.key === key && renderedMixCache.buffer) {
+      onProgress?.(1);
+      return renderedMixCache.buffer;
+    }
     const spb = 60 / ir.bpm, L = timelineBeats(ir);
     const totalSec = Math.max(0.5, L * spb + lead + tail);
-    const off = new OfflineAudioContext(2, Math.ceil(totalSec * SR), SR);
-    const snd = new SoundEngine();
-    Object.assign(snd.settings, sound.settings);
-    snd.samples = sound.samples; snd.loading = Promise.resolve(sound.samples);
-    snd.ensure(off);
-    snd.setBus(ir.bus);
-    const dm = new DrumMachine(off, snd.comp);
+    const totalFrames = Math.ceil(totalSec * SR);
     engine.setSong(ir);
+
+    const noteEvs = [], drumEvs = [], stemLayers = [];
     for (const l of ir.layers) {
       if (!engine.audible(l)) continue;
-      const track = engine.events.find((e) => e.id === l.id);
       if (isStem(l)) {
-        const st = loadedStem(l.stemUrl); if (!st) continue;
-        const g = off.createGain(); g.gain.value = l.volume; g.connect(snd.comp);
-        const src = off.createBufferSource(); src.buffer = st.buffer; src.connect(g); src.start(lead + (l.offsetSec || 0));
-      } else if (isDrums(l)) {
-        const ch = dm.channel(l.drumKit, l.volume);
-        for (const ev of track.list) if (ev.beat < L) dm.trigger(ch, ev.drum, lead + ev.beat * spb, ev.vel);
+        const st = loadedStem(l.stemUrl);
+        if (st) stemLayers.push({ layer: l, buffer: st.buffer });
+        continue;
+      }
+      const track = engine.events.find((e) => e.id === l.id);
+      if (!track) continue;
+      if (isDrums(l)) {
+        for (const ev of track.list) {
+          if (ev.beat < L) drumEvs.push({ t: lead + ev.beat * spb, kit: l.drumKit, vol: l.volume, drum: ev.drum, vel: ev.vel });
+        }
       } else {
-        const g = off.createGain(); g.gain.value = l.volume * 1.1; g.connect(snd.layerChannel(l.instrument, l.fx).input);
-        for (const ev of track.list) if (ev.beat < L) snd.note(ev.pitch, lead + ev.beat * spb, Math.max(0.05, ev.dur * spb * 0.98), ev.vel / 127, l.instrument, g);
+        const duck = isDuckInstrument(l.instrument);
+        for (const ev of track.list) {
+          if (ev.beat < L) {
+            noteEvs.push({
+              t: lead + ev.beat * spb,
+              dur: Math.max(0.05, ev.dur * spb * 0.98),
+              pitch: ev.pitch,
+              vel: ev.vel / 127,
+              inst: l.instrument,
+              vol: l.volume * 1.1,
+              fx: l.fx,
+              duck,
+            });
+          }
+        }
       }
     }
-    return off.startRendering();
+
+    const mainL = new Float32Array(totalFrames), mainR = new Float32Array(totalFrames);
+    const duckL = new Float32Array(totalFrames), duckR = new Float32Array(totalFrames);
+    const kicks = [];
+
+    // Mix studio stems directly into mainL/R with zero graph overhead.
+    for (const { layer, buffer } of stemLayers) {
+      const offIdx = Math.round((lead + (layer.offsetSec || 0)) * SR);
+      const bL = buffer.getChannelData(0), bR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : bL;
+      const startI = Math.max(0, -offIdx), endI = Math.min(buffer.length, totalFrames - offIdx);
+      const gain = layer.volume;
+      for (let i = startI; i < endI; i++) {
+        mainL[offIdx + i] += bL[i] * gain;
+        mainR[offIdx + i] += bR[i] * gain;
+      }
+    }
+
+    // Stage A: parallel 4s voice chunks across CPU cores (avoids O(T^2) Chromium BiquadFilter accumulation).
+    const activeEnd = Math.max(0.5, L * spb + lead);
+    const CHUNK = 4, CHUNK_TAIL = 2.8;
+    const nChunks = Math.max(1, Math.ceil(activeEnd / CHUNK));
+    const pool = Math.min(6, Math.max(2, (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 4));
+    let doneChunks = 0;
+
+    const renderGroup = async (cStart, lenSec, groupNotes, groupDrums, outL, outR) => {
+      if (!groupNotes.length && !groupDrums.length) return;
+      const off = new OfflineAudioContext(2, Math.ceil(lenSec * SR), SR);
+      const snd = new SoundEngine();
+      Object.assign(snd.settings, sound.settings);
+      snd.samples = sound.samples; snd.loading = Promise.resolve(sound.samples);
+      snd.soundfont = sound.soundfont;
+      snd.ctx = off;
+      const sum = off.createGain(); sum.gain.value = 1; sum.connect(off.destination);
+      snd.comp = sum; snd.out = sum; snd.bus = null;
+      const dm = groupDrums.length ? new DrumMachine(off, sum) : null;
+      const dch = new Map(), lch = new Map();
+      for (const d of groupDrums) {
+        const k = `${d.kit}:${d.vol}`;
+        let ch = dch.get(k); if (!ch) { ch = dm.channel(d.kit, d.vol); dch.set(k, ch); }
+        dm.trigger(ch, d.drum, Math.max(0, d.t - cStart), d.vel);
+      }
+      for (const n of groupNotes) {
+        const k = `${n.inst}:${n.vol}`;
+        let g = lch.get(k); if (!g) { g = off.createGain(); g.gain.value = n.vol; g.connect(sum); lch.set(k, g); }
+        snd.note(n.pitch, Math.max(0, n.t - cStart), n.dur, n.vel, n.inst, g);
+      }
+      const buf = await off.startRendering();
+      const offIdx = Math.round(cStart * SR);
+      const bL = buf.getChannelData(0), bR = buf.numberOfChannels > 1 ? buf.getChannelData(1) : bL;
+      const lim = Math.min(buf.length, totalFrames - offIdx);
+      for (let i = 0; i < lim; i++) { outL[offIdx + i] += bL[i]; outR[offIdx + i] += bR[i]; }
+    };
+
+    const chunkJobs = Array.from({ length: nChunks }, (_, ci) => async () => {
+      const cStart = ci * CHUNK, cEnd = Math.min(activeEnd, cStart + CHUNK);
+      const cDrums = drumEvs.filter((e) => e.t >= cStart && e.t < cEnd);
+      for (const d of cDrums) if (d.drum === "kick") kicks.push(d.t);
+      const cMain = noteEvs.filter((e) => !e.duck && e.t >= cStart && e.t < cEnd);
+      const cDuck = noteEvs.filter((e) => e.duck && e.t >= cStart && e.t < cEnd);
+      if (cMain.length || cDrums.length) {
+        const maxDur = cMain.reduce((m, e) => Math.max(m, e.dur), 0);
+        const lenSec = (cEnd - cStart) + Math.min(8, Math.max(CHUNK_TAIL, maxDur + 1.2));
+        await renderGroup(cStart, lenSec, cMain, cDrums, mainL, mainR);
+      }
+      if (cDuck.length) {
+        const maxDur = cDuck.reduce((m, e) => Math.max(m, e.dur), 0);
+        const lenSec = (cEnd - cStart) + Math.min(8, Math.max(CHUNK_TAIL, maxDur + 1.2));
+        await renderGroup(cStart, lenSec, cDuck, [], duckL, duckR);
+      }
+      doneChunks++;
+      onProgress?.(0.05 + (doneChunks / nChunks) * 0.65);
+    });
+
+    let nextJob = 0;
+    await Promise.all(Array.from({ length: Math.min(pool, chunkJobs.length) }, async () => {
+      while (nextJob < chunkJobs.length) await chunkJobs[nextJob++]();
+    }));
+
+    // Stage B: 1-pass MasterBus (Warmth, Tape, Glue, Sidechain, Safety Limiter) with parallel LTI Convolution Reverb.
+    const busSpec = normalizeBus(ir.bus);
+    const dryBusOff = new OfflineAudioContext(2, totalFrames, SR);
+    const bus = new MasterBus(dryBusOff, dryBusOff.destination);
+    // Bypass single-core convolver on long songs and run it in parallel slices below.
+    const parallelSpace = busSpec.space > 0 && totalSec > 12 && bus.reverb;
+    if (parallelSpace) {
+      try { bus.reverb.disconnect(); } catch {}
+      bus.applySettings({ ...busSpec, space: 0 }, 0);
+    } else {
+      bus.applySettings(busSpec, 0);
+    }
+    const mBuf = dryBusOff.createBuffer(2, totalFrames, SR);
+    mBuf.copyToChannel(mainL, 0); mBuf.copyToChannel(mainR, 1);
+    const mSrc = dryBusOff.createBufferSource(); mSrc.buffer = mBuf; mSrc.connect(bus.input); mSrc.start(0);
+    const dBuf = dryBusOff.createBuffer(2, totalFrames, SR);
+    dBuf.copyToChannel(duckL, 0); dBuf.copyToChannel(duckR, 1);
+    const dSrc = dryBusOff.createBufferSource(); dSrc.buffer = dBuf; dSrc.connect(bus.duck); dSrc.start(0);
+    if (busSpec.sidechain > 0) {
+      kicks.sort((a, b) => a - b);
+      for (const kt of kicks) bus.triggerSidechain(kt);
+    }
+    const glueBuf = await dryBusOff.startRendering();
+    onProgress?.(0.84);
+
+    let finalBuf = glueBuf;
+    if (parallelSpace) {
+      // Convolve the bus output across parallel slices (LTI superposition), then sum wet + dry cleanly.
+      const gL = glueBuf.getChannelData(0), gR = glueBuf.getChannelData(1);
+      const wetL = new Float32Array(totalFrames), wetR = new Float32Array(totalFrames);
+      const SLICES = Math.min(pool, Math.max(2, Math.ceil(totalSec / 20)));
+      const sliceFrames = Math.ceil(totalFrames / SLICES);
+      const irTailFrames = Math.ceil(3.0 * SR);
+      await Promise.all(Array.from({ length: SLICES }, async (_, si) => {
+        const s0 = si * sliceFrames, s1 = Math.min(totalFrames, s0 + sliceFrames);
+        if (s0 >= s1) return;
+        const len = (s1 - s0) + irTailFrames;
+        const cOff = new OfflineAudioContext(2, len, SR);
+        const conv = cOff.createConvolver();
+        conv.buffer = makeImpulse(cOff, "hall");
+        const inBuf = cOff.createBuffer(2, s1 - s0, SR);
+        inBuf.copyToChannel(gL.subarray(s0, s1), 0);
+        inBuf.copyToChannel(gR.subarray(s0, s1), 1);
+        const src = cOff.createBufferSource(); src.buffer = inBuf;
+        src.connect(conv).connect(cOff.destination);
+        src.start(0);
+        const wBuf = await cOff.startRendering();
+        const wL = wBuf.getChannelData(0), wR = wBuf.getChannelData(1);
+        const lim = Math.min(wBuf.length, totalFrames - s0);
+        for (let i = 0; i < lim; i++) { wetL[s0 + i] += wL[i]; wetR[s0 + i] += wR[i]; }
+      }));
+      const sp = busSpec.space / 100;
+      const dryGain = 1 - sp * 0.42, wetGain = sp * 1.15;
+      for (let i = 0; i < totalFrames; i++) {
+        const l = gL[i] * dryGain + wetL[i] * wetGain;
+        const r = gR[i] * dryGain + wetR[i] * wetGain;
+        gL[i] = Math.abs(l) <= 0.85 ? l : Math.sign(l) * (0.85 + 0.14 * Math.tanh((Math.abs(l) - 0.85) / 0.14));
+        gR[i] = Math.abs(r) <= 0.85 ? r : Math.sign(r) * (0.85 + 0.14 * Math.tanh((Math.abs(r) - 0.85) / 0.14));
+      }
+      finalBuf = glueBuf;
+    }
+
+    onProgress?.(1);
+    renderedMixCache = { key, buffer: finalBuf, wav: null };
+    return finalBuf;
   }
 
-  async function exportMaster() {
+  // Render a crisp 1280x720 dark Overtone studio card with the song's real Energy Wave for MP4 video export.
+  async function renderShareCardPng() {
+    const W = 1280, H = 720;
+    const c = document.createElement("canvas");
+    c.width = W; c.height = H;
+    const x = c.getContext("2d");
+    // Background obsidian gradient
+    const bg = x.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, "#10151b"); bg.addColorStop(1, "#090c10");
+    x.fillStyle = bg; x.fillRect(0, 0, W, H);
+    // Subtle emerald glow behind wave
+    const glow = x.createRadialGradient(W * 0.52, H * 0.56, 40, W * 0.52, H * 0.56, 540);
+    glow.addColorStop(0, "rgba(63, 174, 140, 0.14)"); glow.addColorStop(1, "rgba(0, 0, 0, 0)");
+    x.fillStyle = glow; x.fillRect(0, 0, W, H);
+
+    // Header: logo + wordmark
+    try {
+      const logo = new Image();
+      logo.src = "/studio/logo.svg";
+      await new Promise((res) => { logo.onload = res; logo.onerror = res; setTimeout(res, 400); });
+      if (logo.naturalWidth) x.drawImage(logo, 76, 56, 38, 38);
+    } catch {}
+    x.fillStyle = "#eef2f5"; x.font = "700 24px Onest, -apple-system, system-ui, sans-serif";
+    x.fillText("Overtone", 126, 83);
+    x.fillStyle = "#66727e"; x.font = "500 17px Onest, -apple-system, system-ui, sans-serif";
+    x.textAlign = "right"; x.fillText("vibe produced locally", W - 76, 82); x.textAlign = "left";
+
+    // Song title + meta
+    x.fillStyle = "#ffffff"; x.font = "700 46px 'Plus Jakarta Sans', Onest, -apple-system, sans-serif";
+    x.fillText(String(ir.title || "Untitled Vibe").slice(0, 38), 76, 178);
+    x.fillStyle = "#98a4b0"; x.font = "500 20px Onest, -apple-system, system-ui, sans-serif";
+    const meta = `${ir.bpm} BPM  ·  ${keyLabel(ir.key)}  ·  ${fmt(songSeconds(ir))}`;
+    x.fillText(meta, 76, 214);
+
+    // Energy Wave stage card
+    const sx = 76, sy = 252, sw = W - 152, sh = 320;
+    x.fillStyle = "#12171e"; x.strokeStyle = "#222b35"; x.lineWidth = 1.5;
+    roundRect(x, sx, sy, sw, sh, 20); x.fill(); x.stroke();
+
+    const spans = sectionSpans(ir), total = timelineBeats(ir) || 1;
+    const layers = ir.layers.filter((l) => !l.muted);
+    const PALETTE = ["#3FAE8C", "#E38B3E", "#5B92DB", "#E46875", "#9C82E3", "#94A3B8"];
+    const bins = 96;
+    const energyAt = (u) => {
+      const b = u * total;
+      const s = spans.find((sp) => b >= sp.start && b < sp.end) || spans[spans.length - 1];
+      return (s?.energy ?? 70) / 100;
+    };
+    const cy = sy + sh * 0.52;
+    const heights = layers.map((l, li) => {
+      const arr = new Float32Array(bins);
+      const seed = (li + 1) * 1.73;
+      for (let i = 0; i < bins; i++) {
+        const u = i / (bins - 1);
+        const e = 0.25 + 0.75 * energyAt(u);
+        const ripple = 0.65 + 0.35 * Math.sin(u * 22 + seed) * Math.cos(u * 9 - seed * 0.7);
+        arr[i] = e * ripple;
+      }
+      return arr;
+    });
+    const stacks = Array.from({ length: bins }, (_, i) => heights.reduce((a, h) => a + h[i], 0) || 1);
+    const maxAmp = sh * 0.34;
+    const prevTop = new Float32Array(bins);
+    for (let i = 0; i < bins; i++) prevTop[i] = cy - maxAmp * (0.35 + 0.65 * energyAt(i / (bins - 1)));
+    layers.forEach((_, li) => {
+      const nextTop = new Float32Array(bins);
+      for (let i = 0; i < bins; i++) {
+        const totalBand = 2 * maxAmp * (0.35 + 0.65 * energyAt(i / (bins - 1)));
+        nextTop[i] = prevTop[i] + (heights[li][i] / stacks[i]) * totalBand;
+      }
+      x.beginPath();
+      for (let i = 0; i < bins; i++) {
+        const px = sx + 20 + (i / (bins - 1)) * (sw - 40);
+        if (i === 0) x.moveTo(px, prevTop[i]); else x.lineTo(px, prevTop[i]);
+      }
+      for (let i = bins - 1; i >= 0; i--) {
+        const px = sx + 20 + (i / (bins - 1)) * (sw - 40);
+        x.lineTo(px, nextTop[i]);
+      }
+      x.closePath();
+      x.fillStyle = PALETTE[li % PALETTE.length];
+      x.globalAlpha = 0.78; x.fill(); x.globalAlpha = 1;
+      prevTop.set(nextTop);
+    });
+
+    // Energy Curve overlay + section footer labels
+    const pts = spans.map((sp) => ({
+      px: sx + 20 + (((sp.start + sp.end) * 0.5) / total) * (sw - 40),
+      py: sy + sh - 54 - ((sp.energy ?? 70) / 100) * (sh - 96),
+      sp,
+    }));
+    if (pts.length) {
+      x.beginPath();
+      x.moveTo(sx + 20, pts[0].py);
+      for (let i = 0; i < pts.length; i++) {
+        if (i === 0) x.lineTo(pts[i].px, pts[i].py);
+        else {
+          const mx = (pts[i - 1].px + pts[i].px) * 0.5;
+          x.bezierCurveTo(mx, pts[i - 1].py, mx, pts[i].py, pts[i].px, pts[i].py);
+        }
+      }
+      x.lineTo(sx + sw - 20, pts[pts.length - 1].py);
+      x.strokeStyle = "#3FAE8C"; x.lineWidth = 3; x.stroke();
+      for (const p of pts) {
+        x.beginPath(); x.arc(p.px, p.py, 7, 0, Math.PI * 2);
+        x.fillStyle = "#12171e"; x.fill(); x.strokeStyle = "#3FAE8C"; x.lineWidth = 2.5; x.stroke();
+        x.fillStyle = "#98a4b0"; x.font = "500 15px Onest, system-ui, sans-serif";
+        x.textAlign = "center"; x.fillText(p.sp.name, p.px, sy + sh - 18);
+      }
+      x.textAlign = "left";
+    }
+
+    // Active layer pills at bottom
+    let px = 76;
+    const py = 626;
+    x.font = "600 16px Onest, system-ui, sans-serif";
+    for (let i = 0; i < Math.min(layers.length, 6); i++) {
+      const name = layers[i].name;
+      const tw = x.measureText(name).width + 44;
+      if (px + tw > W - 76) break;
+      x.fillStyle = "#151b23"; x.strokeStyle = "#26303c"; x.lineWidth = 1.2;
+      roundRect(x, px, py - 24, tw, 38, 10); x.fill(); x.stroke();
+      x.beginPath(); x.arc(px + 18, py - 5, 5, 0, Math.PI * 2);
+      x.fillStyle = PALETTE[i % PALETTE.length]; x.fill();
+      x.fillStyle = "#eef2f5"; x.fillText(name, px + 32, py);
+      px += tw + 12;
+    }
+
+    const blob = await new Promise((res) => c.toBlob(res, "image/png"));
+    return blob ? new Uint8Array(await blob.arrayBuffer()) : new Uint8Array(0);
+  }
+
+  async function exportAudio(format = "wav") {
     if (exporting) return;
-    exporting = true; renderTransport();
+    exporting = true; exportLabel = "Exporting..."; renderActions();
+    const setStatus = (txt) => {
+      exportLabel = txt;
+      const b = $("vb-export");
+      if (b && b.firstChild?.nodeType === 3) b.firstChild.textContent = txt;
+    };
     try {
       const t0 = performance.now();
-      const buf = await renderMix();
+      const buf = await renderMix({
+        onProgress: (p) => setStatus(p < 0.99 ? `Exporting ${Math.round(p * 100)}%` : "Encoding..."),
+      });
       const t1 = performance.now();
-      const wav = encodeWav(buf);
+      if (!renderedMixCache?.wav) renderedMixCache.wav = encodeWav(buf);
+      const wav = renderedMixCache.wav;
       const t2 = performance.now();
-      const name = `${fileBase()}.wav`;
-      download(wav, name);
-      lastExport = { bytes: wav.size, seconds: buf.duration, name, renderMs: Math.round(t1 - t0), encodeMs: Math.round(t2 - t1) };
-      hooks.toast(`Exported ${name}`);
+      let blob = wav;
+      let ext = "wav";
+      if (format !== "wav") {
+        setStatus(`Encoding ${format.toUpperCase()}...`);
+        let body = wav;
+        let headers = { "Content-Type": "audio/wav" };
+        if (format === "mp4") {
+          const png = await renderShareCardPng();
+          const wavBytes = new Uint8Array(await wav.arrayBuffer());
+          const packed = new Uint8Array(4 + png.length + wavBytes.length);
+          new DataView(packed.buffer).setUint32(0, png.length, false);
+          packed.set(png, 4);
+          packed.set(wavBytes, 4 + png.length);
+          body = packed;
+          headers = { "Content-Type": "application/x-overtone-video" };
+        }
+        const r = await fetch(`/api/export/transcode?format=${encodeURIComponent(format)}`, {
+          method: "POST", headers, body,
+        });
+        if (!r.ok) {
+          let err = `HTTP ${r.status}`;
+          try { const j = await r.json(); if (j.error) err = j.error; } catch {}
+          throw new Error(err);
+        }
+        blob = await r.blob();
+        ext = format;
+      }
+      const name = `${fileBase()}.${ext}`;
+      download(blob, name);
+      const totalSec = ((performance.now() - t0) / 1000).toFixed(1);
+      lastExport = { bytes: blob.size, seconds: buf.duration, name, format: ext, renderMs: Math.round(t1 - t0), encodeMs: Math.round(t2 - t1) };
+      hooks.toast(`Exported ${name} (${totalSec}s)`);
     } catch (e) {
       hooks.toast(`Export failed: ${e.message || e}`);
-    } finally { exporting = false; renderTransport(); }
+    } finally { exporting = false; exportLabel = ""; renderActions(); }
   }
+  const exportMaster = () => exportAudio("wav");
   let lastExport = null;
   const fileBase = () => `${(ir.title || "vibe").replace(/[\\/:*?"<>|]+/g, " ").trim() || "vibe"}${history.version ? ` ${history.version}` : ""}`;
   const hasDraft = () => ir.layers.some((l) => !isStem(l) && (l.notes.length || l.drumHits.length));
@@ -1619,14 +1959,37 @@ export function createVibe(hooks) {
   const canWav = () => ir.layers.some((l) => engine.audible(l) && (isStem(l) ? loadedStem(l.stemUrl) : l.notes.length || l.drumHits.length));
   function openExportMenu(anchor) {
     menu.replaceChildren();
-    const item = (label, fn, enabled = true) => {
-      const b = menuItem(label, false, () => { menu.hidePopover(); try { fn(); } catch (e) { hooks.toast(String(e.message || e)); } });
-      b.disabled = !enabled; menu.append(b);
+    menu.classList.add("vb-exp-menu");
+    const hasFfmpeg = caps.export?.ffmpeg !== false && (caps.export?.formats?.includes("mp3") ?? true);
+    const group = (title) => menu.append(el("div", "vb-exp-head", title));
+    const item = (title, sub, tag, fn, enabled = true) => {
+      const b = btn("vb-exp-item", "", () => { menu.hidePopover(); try { fn(); } catch (e) { hooks.toast(String(e.message || e)); } });
+      b.disabled = !enabled;
+      const left = el("span", "vb-exp-l");
+      left.append(el("b", "", title));
+      if (sub) left.append(el("small", "", sub));
+      b.append(left, el("span", "vb-exp-tag", tag));
+      menu.append(b);
     };
-    item("Master WAV", exportMaster, canWav());
-    item("MIDI (.mid)", exportMidi);
-    item("Score (.abc)", exportAbc, ir.layers.some((l) => !isStem(l) && !isDrums(l) && l.notes.length));
+    const audioOk = canWav();
+    group("Audio");
+    if (hasFfmpeg) {
+      item("MP3 Audio", "320 kbps · share anywhere", "MP3", () => exportAudio("mp3"), audioOk);
+      item("MP4 Video", "HD Energy Wave card · X & Telegram", "MP4", () => exportAudio("mp4"), audioOk);
+    }
+    item("Master WAV", "48 kHz 16-bit lossless", "WAV", () => exportAudio("wav"), audioOk);
+    if (hasFfmpeg) {
+      item("Apple M4A", "AAC 256 kbps", "M4A", () => exportAudio("m4a"), audioOk);
+      item("FLAC Lossless", "Studio compressed", "FLAC", () => exportAudio("flac"), audioOk);
+    }
+    if (hasDraft()) {
+      group("Notes & DAW");
+      item("Multitrack MIDI", "FL Studio, Logic, Ableton", "MID", exportMidi, true);
+      item("Sheet Score", "ABC notation", "ABC", exportAbc, ir.layers.some((l) => !isStem(l) && !isDrums(l) && l.notes.length));
+    }
     menu.showPopover();
+    const onToggle = () => { if (!menu.matches(":popover-open")) { menu.classList.remove("vb-exp-menu"); menu.removeEventListener("toggle", onToggle); } };
+    menu.addEventListener("toggle", onToggle);
     const r = anchor.getBoundingClientRect();
     menu.style.left = `${Math.max(12, Math.min(r.right - menu.offsetWidth, innerWidth - menu.offsetWidth - 12))}px`;
     menu.style.top = `${r.bottom + 6}px`;
@@ -1722,14 +2085,10 @@ export function createVibe(hooks) {
       host.append(b);
     }
     // Studio audio only: Export is the WAV. With note layers it opens WAV, MIDI and ABC.
-    if (hasDraft()) {
+    if (hasDraft() || canWav()) {
       const e = btn("btn vb-export", "", (ev) => openExportMenu(ev.currentTarget)); e.id = "vb-export"; e.disabled = exporting;
-      e.append(document.createTextNode(exporting ? "Exporting..." : "Export")); e.insertAdjacentHTML("beforeend", ICON.chev);
+      e.append(document.createTextNode(exporting ? (exportLabel || "Exporting...") : "Export")); e.insertAdjacentHTML("beforeend", ICON.chev);
       e.setAttribute("aria-haspopup", "menu");
-      host.append(e);
-    } else if (canWav()) {
-      const e = btn("btn", exporting ? "Exporting..." : "Export", exportMaster); e.id = "vb-export"; e.disabled = exporting;
-      e.title = "Master WAV, 48 kHz 16-bit, the mix as you hear it";
       host.append(e);
     }
   }
