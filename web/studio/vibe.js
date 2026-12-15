@@ -1,7 +1,7 @@
 // Vibe workspace: arrangement of Song IR layers, synchronous multitrack playback (19 instruments + 5 drum
 // kits + Demucs studio stems), git-style versions, the studio render, Lego / Repaint audio layers and the master
 // WAV export. The chat lives in the app-level Assistant (assistant.js), which drives this through the returned API.
-import { sound, SoundEngine, INSTRUMENTS, INSTRUMENT_MAP, INSTRUMENT_CATEGORIES, normalizeInstrument, GUITAR_PROFILES, GUITAR_PRESETS, effectiveLayerFx } from "./sound.js";
+import { sound, SoundEngine, INSTRUMENTS, INSTRUMENT_MAP, INSTRUMENT_CATEGORIES, normalizeInstrument, GUITAR_PROFILES, effectiveLayerFx } from "./sound.js";
 import { MasterBus, createChannelStrip, makeImpulse, normalizeBus, normalizeFx } from "./dsp.js";
 import { splitStems, ensureStem, loadedStem, encodeWav, download, stemCapabilities, isStandalone } from "./stems.js";
 import { api } from "./api.js";
@@ -1448,12 +1448,6 @@ export function createVibe(hooks) {
   }
 
   // ---------- Layer Tone & Guitar Rig popover (full manual parity with Producer's set_layer_fx)
-  const GENERAL_FX_PRESETS = [
-    { id: "warm", label: "Warm", fx: { drive: 0.14, chorus: 0.12, delay: 0.10, reverb: 0.24, tone: 0.42, sustain: 0.62 } },
-    { id: "wide", label: "Wide Chorus", fx: { drive: 0.08, chorus: 0.68, delay: 0.22, reverb: 0.30, tone: 0.54, sustain: 0.68 } },
-    { id: "dreamy", label: "Dreamy", fx: { drive: 0.10, chorus: 0.56, delay: 0.48, reverb: 0.62, tone: 0.46, sustain: 0.85 } },
-    { id: "dry", label: "Dry", fx: { drive: 0, chorus: 0, delay: 0, reverb: 0, tone: 0.52, sustain: 0.50 } },
-  ];
   function hasCustomFx(l) {
     if (!l || isDrums(l) || isStem(l) || !l.fx) return false;
     const f = normalizeFx(l.fx);
@@ -1468,7 +1462,6 @@ export function createVibe(hooks) {
       const l = ir.layers.find((x) => x.id === layerId);
       if (!l) { try { pop.hidePopover(); } catch {} return; }
       const instId = normalizeInstrument(l.instrument);
-      const isGuitar = Boolean(GUITAR_PROFILES[instId]);
       const eff = effectiveLayerFx(instId, l.fx);
       let live = { ...eff };
       pop.replaceChildren();
@@ -1481,6 +1474,7 @@ export function createVibe(hooks) {
       });
       head.append(title, reset);
 
+      const instWrap = el("div", "fx-inst-wrap");
       const sel = el("select", "fx-inst");
       sel.setAttribute("aria-label", `${l.name} instrument`);
       for (const cat of INSTRUMENT_CATEGORIES.filter((c) => c.id !== "all")) {
@@ -1499,29 +1493,8 @@ export function createVibe(hooks) {
         editLayer(layerId, (x) => { x.instrument = nextInst; }, `Switch ${l.name} to ${INSTRUMENT_MAP[nextInst]?.label || nextInst}`);
         renderPop();
       };
-
-      const presets = isGuitar ? GUITAR_PRESETS : GENERAL_FX_PRESETS;
-      const presetRow = el("div", "fx-presets");
-      const matchesPreset = (p) => Object.entries(p.fx).every(([k, v]) => Math.abs((live[k] ?? 0) - v) <= 0.05);
-      const presetBtns = [];
-      const syncPresetMarks = () => presetBtns.forEach(({ b, p }) => b.classList.toggle("is-on", matchesPreset(p)));
-      const sliders = new Map();
-      const applyLive = (nextFx, commitLabel = null) => {
-        live = { ...live, ...nextFx };
-        const cur = ir.layers.find((x) => x.id === layerId);
-        if (cur) {
-          cur.fx = { ...live };
-          engine.channels.get(layerId)?.strip?.setFx(live);
-        }
-        for (const [k, s] of sliders) s.set(live[k]);
-        syncPresetMarks();
-        if (commitLabel) editLayer(layerId, (x) => { x.fx = normalizeFx(live); }, commitLabel);
-      };
-      for (const p of presets) {
-        const b = btn("fx-preset", p.label, () => applyLive(p.fx, `${l.name}: ${p.label}`));
-        presetBtns.push({ b, p });
-        presetRow.append(b);
-      }
+      instWrap.append(sel);
+      instWrap.insertAdjacentHTML("beforeend", '<svg class="fx-inst-chev" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M4.5 6.2 8 2.8l3.5 3.4M4.5 9.8 8 13.2l3.5-3.4" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>');
 
       const grid = el("div", "fx-grid");
       const defs = [
@@ -1553,15 +1526,12 @@ export function createVibe(hooks) {
           set(val);
           const cur = ir.layers.find((x) => x.id === layerId);
           if (cur) { cur.fx = { ...live }; engine.channels.get(layerId)?.strip?.setFx(live); }
-          syncPresetMarks();
         };
         inp.onchange = () => editLayer(layerId, (x) => { x.fx = normalizeFx(live); }, `${l.name} ${d.label.toLowerCase()}`);
-        sliders.set(d.k, { set });
         row.append(lbl, inp, out);
         grid.append(row);
       }
-      syncPresetMarks();
-      pop.append(head, sel, presetRow, grid);
+      pop.append(head, instWrap, grid);
     };
 
     renderPop();

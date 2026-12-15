@@ -913,11 +913,12 @@ input.vv-title:focus { border: 0; background: var(--fill); }
 .fx-head b { font-size: 13.5px; font-weight: 620; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fx-reset { border: 0; background: none; color: var(--text3); font-size: 11.5px; font-weight: 550; padding: 2px 6px; border-radius: 5px; }
 .fx-reset:hover { background: var(--fill); color: var(--ink); }
-.fx-inst { height: 30px; padding: 2px 24px 2px 9px; font-size: 12.5px; background: var(--paper); border: 1px solid var(--line); border-radius: 7px; color: var(--ink); }
-.fx-presets { display: flex; flex-wrap: wrap; gap: 4px; }
-.fx-preset { height: 24px; padding: 0 9px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--text2); font-size: 11px; font-weight: 550; transition: border-color .1s, color .1s, background .1s; }
-.fx-preset:hover { border-color: var(--text3); color: var(--ink); background: var(--fill); }
-.fx-preset.is-on { border-color: var(--layer-1); color: var(--layer-1); background: color-mix(in srgb, var(--layer-1) 10%, var(--surface)); }
+.fx-inst-wrap { position: relative; display: flex; align-items: center; }
+.fx-inst { width: 100%; height: 34px; padding: 0 32px 0 11px; font-size: 13px; font-weight: 550; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; color: var(--ink); box-shadow: 0 1px 2px rgba(0, 0, 0, .05); cursor: pointer; appearance: none; transition: border-color .12s, background .12s, box-shadow .12s; }
+.fx-inst:hover { border-color: var(--text3); background: var(--fill); }
+.fx-inst:focus-visible { outline: none; border-color: var(--layer-1); box-shadow: 0 0 0 2px color-mix(in srgb, var(--layer-1) 18%, transparent); }
+.fx-inst-chev { position: absolute; right: 10px; color: var(--text3); pointer-events: none; transition: color .12s; }
+.fx-inst-wrap:hover .fx-inst-chev { color: var(--ink); }
 .fx-grid { display: flex; flex-direction: column; gap: 7px; }
 .fx-row { display: grid; grid-template-columns: 52px minmax(0, 1fr) 36px; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text2); }
 .fx-row output { text-align: right; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--text3); font-variant-numeric: tabular-nums; }
