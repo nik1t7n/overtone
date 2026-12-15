@@ -16,6 +16,7 @@
     <a href="#quick-start">Quick Start</a> &middot;
     <a href="#ai-producer-providers">Providers</a> &middot;
     <a href="#progressive-audio-tiers">Audio Tiers</a> &middot;
+    <a href="#roadmap">Roadmap</a> &middot;
     <a href="docs/architecture.md">Docs</a>
   </p>
 </div>
@@ -114,6 +115,22 @@ The UI discovers active capabilities dynamically from `GET /api/vibe/capabilitie
 | **Tier 2** | + Demucs `htdemucs_6s` | Automatic 6-stem separation (`Vocals`, `Drums`, `Bass`, `Guitar`, `Piano`, `Other`) | ~3.7s for 52s song |
 | **Tier 3** | + [ACE-Step 1.5 XL Base](https://github.com/ace-step/ACE-Step-1.5) | `+ Layer` (Lego overdubs), `Repaint` span edits, `Cover` (1-to-1 lyrics swap) | ~35-58s (MLX DiT + VAE) |
 | **Tier 4** | + SheetSage2 | Hum-to-Melody microphone recording & `Extract Notes` audio-to-MIDI | ~10-20s per clip |
+
+## Roadmap
+
+Overtone is built in the open for anyone who wants iterative, agent-native music production without heavyweight installs or cloud lock-in:
+
+- **v0.3 - Pro Local Sound & Open Skills**
+  - Custom `.sf2` SoundFont drag-and-drop and per-track stereo pan, send reverb, and drive controls with full UI-to-Producer parity.
+  - Automatic Producer self-repair loop - run the deterministic music critic after every patch and silently resolve clashes or low-end mud before playback.
+  - Expanded open-source `skills/*/SKILL.md` library (synthwave, phonk, orchestral, indie acoustic, house/DnB) plus one-command community skill install.
+- **v0.4 - Pluggable Neural Backends**
+  - Unified model adapter across local and hosted music models (ACE Music V1 Flash, ACE-Step 1.5 XL, YuE2, MusicGen, and cloud APIs for laptops without local GPUs).
+  - One-click hybrid stem loop directly from Vibe mode (`Vibe -> Render -> 6 Stems -> Lock -> Overdub / Cover`).
+  - Lyrics & Parody Studio with bar-locked syllable alignment and automatic cover-strength tuning.
+- **v0.5 - Shareable Projects & Agent Ecosystem**
+  - Single-file `.overtone.json` project export/import preserving full `v1 -> vN` Git history, energy curves, and master bus settings.
+  - Built-in **Overtone MCP server** so external coding agents (Claude Code, Codex, Cursor) can compose, mix, and audition tracks live in your browser.
 
 ## Testing
 

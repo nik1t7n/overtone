@@ -53,8 +53,8 @@ button:disabled { cursor: default; }
 /* Top bar: brand left | transport + studio tabs center | mode switch & actions right (auto columns never overlap) */
 .topbar { container: topbar / inline-size; display: grid; grid-template-columns: auto minmax(8px, 1fr) auto minmax(8px, 1fr) auto; align-items: center; padding: 0 14px 0 10px; background: var(--surface); border-bottom: 1px solid var(--line-soft); min-width: 0; }
 .top-left { grid-column: 1; display: flex; align-items: center; gap: 8px; min-width: 0; }
-.brand { display: inline-flex; align-items: center; gap: 8px; user-select: none; }
-.brand-mark { flex: none; display: block; }
+.brand { display: inline-flex; align-items: center; gap: 7px; user-select: none; }
+.brand-mark { flex: none; display: block; width: 24px; height: 24px; border-radius: 6px; }
 .top-transport { grid-column: 3; display: flex; align-items: center; justify-content: center; gap: 10px; min-width: 0; }
 .transport-bar { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 999px; background: var(--fill); border: 1px solid var(--line-soft); flex: none; }
 .t-rew { width: 28px; height: 28px; border: 0; border-radius: 999px; background: none; color: var(--text2); display: grid; place-items: center; padding: 0; transition: background .12s, color .12s; }
