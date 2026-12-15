@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
+  <defs>
+    <linearGradient id="canvasBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="68%" stop-color="#faf9f6"/>
+      <stop offset="100%" stop-color="#f3efe7"/>
+    </linearGradient>
+
+    <radialGradient id="softGlow" cx="22%" cy="46%" r="36%">
+      <stop offset="0%" stop-color="#fde68a" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#d1fae5" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="bgWave1" x1="0" y1="0" x2="1" y2="0.2">
+      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.14"/>
+      <stop offset="55%" stop-color="#1e755e" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#18222c" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="bgWave2" x1="0" y1="0" x2="1" y2="0.3">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.13"/>
+      <stop offset="55%" stop-color="#1e755e" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#18222c" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="waveRim" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.0"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.88"/>
+      <stop offset="75%" stop-color="#fde68a" stop-opacity="0.60"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <linearGradient id="logoBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f7f4ee"/>
+    </linearGradient>
+    <linearGradient id="h1" x1="0" y1="0" x2="1" y2="0.35">
+      <stop offset="0%" stop-color="#fcd34d"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="h2" x1="0" y1="0" x2="1" y2="0.45">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#1e755e"/>
+    </linearGradient>
+    <linearGradient id="h3" x1="0" y1="0" x2="1" y2="0.75">
+      <stop offset="0%" stop-color="#293845"/>
+      <stop offset="100%" stop-color="#0f1720"/>
+    </linearGradient>
+    <clipPath id="squircle">
+      <rect x="4" y="4" width="112" height="112" rx="26"/>
+    </clipPath>
+
+    <filter id="iconShadow" x="-30%" y="-25%" width="160%" height="175%">
+      <feDropShadow dx="0" dy="16" stdDeviation="22" flood-color="#0f1720" flood-opacity="0.13"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#1e755e" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <rect width="1280" height="640" fill="url(#canvasBg)"/>
+  <rect width="1280" height="640" fill="url(#softGlow)"/>
+
+  <path d="M-20 546 C 240 490, 460 584, 780 518 C 1000 472, 1140 508, 1300 532 L 1300 660 L -20 660 Z" fill="url(#bgWave1)"/>
+  <path d="M-20 578 C 280 534, 510 612, 820 556 C 1030 518, 1165 548, 1300 568 L 1300 660 L -20 660 Z" fill="url(#bgWave2)"/>
+  <path d="M-20 546 C 240 490, 460 584, 780 518 C 1000 472, 1140 508, 1300 532" fill="none" stroke="url(#waveRim)" stroke-width="1.8"/>
+
+  <g transform="translate(212, 178) scale(1.92)" filter="url(#iconShadow)">
+    <g clip-path="url(#squircle)">
+      <rect x="4" y="4" width="112" height="112" fill="url(#logoBg)"/>
+      <path d="M-6 52 C 18 28, 36 74, 60 48 C 84 22, 102 68, 126 44 L 126 122 L -6 122 Z" fill="url(#h1)" opacity="0.34"/>
+      <path d="M-6 66 C 24 40, 50 86, 82 58 C 100 42, 112 50, 126 58 L 126 122 L -6 122 Z" fill="url(#h2)" opacity="0.82"/>
+      <path d="M-6 82 C 28 60, 58 98, 90 74 C 106 62, 115 68, 126 76 L 126 122 L -6 122 Z" fill="url(#h3)"/>
+      <path d="M-6 52 C 18 28, 36 74, 60 48 C 84 22, 102 68, 126 44" fill="none" stroke="#f59e0b" stroke-opacity="0.55" stroke-width="1.5"/>
+      <path d="M-6 66 C 24 40, 50 86, 82 58 C 100 42, 112 50, 126 58" fill="none" stroke="#ffffff" stroke-opacity="0.62" stroke-width="1.6"/>
+    </g>
+    <rect x="4.8" y="4.8" width="110.4" height="110.4" rx="25.2" fill="none" stroke="#0f1720" stroke-opacity="0.10" stroke-width="1.3"/>
+  </g>
+
+  <g transform="translate(498, 0)">
+    <text x="0" y="284" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Helvetica Neue, sans-serif" font-size="104" font-weight="700" fill="#111820" letter-spacing="-3.2">Overtone</text>
+    <text x="3" y="352" font-family="SF Pro Text, -apple-system, BlinkMacSystemFont, Helvetica Neue, sans-serif" font-size="34" font-weight="500" fill="#1e755e" letter-spacing="-0.6">Vibe produce your music.</text>
+    <text x="3" y="398" font-family="SF Pro Text, -apple-system, BlinkMacSystemFont, Helvetica Neue, sans-serif" font-size="30" font-weight="400" fill="#64748b" letter-spacing="-0.4">Iterative, versioned, multi-layer local AI studio.</text>
+  </g>
+</svg>

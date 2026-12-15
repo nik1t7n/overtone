@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""Overtone studio server (pure Python standard library).
+
+- Serves the web studio from web/ at '/', '/studio/*' and '/fonts/*' with ETag/304 validation.
+- POST /api/vibe/chat streams the AI Producer as SSE: `status`, `delta` text, `patch` and `actions` (parsed fenced
+  blocks), `error`, `done`. The LLM is any provider server/llm.py supports.
+- Everything else goes to an optional audio backend: the Overtone sidecar (OVERTONE_SIDECAR_URL, which fronts ACE
+  Music with stems, Lego, Repaint and Cover) or ACE Music directly (OVERTONE_ACEMUSIC_URL). PCM comes from the
+  sidecar as Opus (11-16x smaller), is decoded back to exact float32 48 kHz stereo with ffmpeg, and is cached in
+  RAM with immutable covers, examples, scores and stems.
+- With no backend configured, or one that does not answer, the studio runs standalone: capabilities, info,
+  sessions and cover state answer with clean empty JSON, so the WebAudio DAW and the AI Producer work at once.
+
+Configuration is environment only (a .env in the repo root is loaded first); see .env.example.
+"""
+import collections
+import http.client
+import http.server
+import json
+import mimetypes
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+try:
+    from . import envfile, llm, prompt
+except ImportError:  # run as a script: python3 server/studio_server.py
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import envfile
+    import llm
+    import prompt
+
+MAX_PCM_CACHE_BYTES = 128 * 1024 * 1024
+MAX_ASSET_CACHE_BYTES = 256 * 1024 * 1024  # covers, examples, scores and Demucs stems (~1.7 MB each)
+UPSTREAM_TIMEOUT_S = 300
+DOWN_RETRY_S = 10  # after a failed connect, answer standalone for this long before trying the backend again
+UI_PREFIXES = ("/studio/", "/fonts/")
+STATIC_TYPES = {
+    ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
+    ".json": "application/json", ".svg": "image/svg+xml", ".woff2": "font/woff2",
+    ".ttf": "font/ttf", ".png": "image/png", ".mp3": "audio/mpeg", ".txt": "text/plain; charset=utf-8",
+}
+LOOPBACK = ("127.0.0.1", "localhost", "::1", "0.0.0.0", "")
+
+STANDALONE_CAPABILITIES = {"stems": False, "lego": False, "repaint": False, "cover": False, "sheetsage2": False,
+                           "acemusic": False}
+STANDALONE_REPLIES = {
+    "/api/info": {"readiness": "standalone", "mode": "standalone", "busy": False, "running": [], "queued": []},
+    "/api/sessions": {"sessions": [], "more": False},
+    "/api/cover": {"ready": False},
+}
+
+
+# ---------------------------------------------------------------- configuration
+class Settings:
+    def __init__(self, host="127.0.0.1", port=23765, upstream=None, upstream_kind=None, web_root=None, ffmpeg=None,
+                 connect_timeout=2.0):
+        self.host, self.port = host, int(port)
+        self.upstream_kind = upstream_kind if upstream else None
+        self.upstream = Upstream(upstream, connect_timeout) if upstream else None
+        self.web_root = os.path.realpath(web_root or os.path.join(envfile.REPO_ROOT, "web"))
+        self.ffmpeg = ffmpeg
+
+    @classmethod
+    def from_env(cls, env=None):
+        env = os.environ if env is None else env
+        host = env.get("OVERTONE_HOST") or "127.0.0.1"
+        port = int(env.get("OVERTONE_PORT") or 23765)
+        url, kind = env.get("OVERTONE_SIDECAR_URL"), "sidecar"
+        if not url and env.get("ACEMUSIC_REMOTE_HOST"):  # legacy names
+            url = f"http://{env['ACEMUSIC_REMOTE_HOST']}:{env.get('ACEMUSIC_REMOTE_PORT') or 23766}"
+        if not url:
+            url, kind = env.get("OVERTONE_ACEMUSIC_URL"), "acemusic"
+        if url and _points_at_self(url, host, port):
+            print(f"overtone: ignoring backend {url}: it is this server's own address", file=sys.stderr)
+            url = None
+        ffmpeg = env.get("OVERTONE_FFMPEG") or shutil.which("ffmpeg")
+        return cls(host, port, url or None, kind, env.get("OVERTONE_WEB_ROOT"), ffmpeg,
+                   float(env.get("OVERTONE_UPSTREAM_CONNECT_TIMEOUT") or 2.0))
+
+
+def _points_at_self(url, host, port):
+    u = urllib.parse.urlparse(url)
+    return (u.port or (443 if u.scheme == "https" else 80)) == port and (u.hostname or "") in LOOPBACK \
+        and host in LOOPBACK
+
+
+class Upstream:
+    """The audio backend, with a short connect timeout and a brief 'down' memory so a missing backend costs
+    one connect attempt every DOWN_RETRY_S, not one per request."""
+
+    def __init__(self, url, connect_timeout=2.0):
+        u = urllib.parse.urlparse(url if "://" in url else "http://" + url)
+        self.url = url
+        self.https = u.scheme == "https"
+        self.host = u.hostname or "127.0.0.1"
+        self.port = u.port or (443 if self.https else 80)
+        self.connect_timeout = connect_timeout
+        self.down_until = 0.0
+
+    @property
+    def netloc(self):
+        return f"{self.host}:{self.port}"
+
+    def is_down(self):
+        return time.time() < self.down_until
+
+    def connect(self, timeout=UPSTREAM_TIMEOUT_S):
+        """An open connection, or OSError (and the backend marked down for a while)."""
+        if self.is_down():
+            raise ConnectionRefusedError("audio backend is down")
+        cls = http.client.HTTPSConnection if self.https else http.client.HTTPConnection
+        conn = cls(self.host, self.port, timeout=self.connect_timeout)
+        try:
+            conn.connect()
+        except OSError:
+            conn.close()
+            self.down_until = time.time() + DOWN_RETRY_S
+            raise
+        conn.sock.settimeout(timeout)
+        self.down_until = 0.0
+        return conn
+
+    def get_json(self, path, timeout=5):
+        conn = self.connect(timeout)
+        try:
+            conn.request("GET", path, headers={"Host": self.netloc})
+            resp = conn.getresponse()
+            data = resp.read()
+        finally:
+            conn.close()
+        try:
+            return resp.status, json.loads(data)
+        except ValueError:
+            return resp.status, None
+
+
+def capabilities(settings):
+    """What the studio can do right now; standalone when no backend answers."""
+    info = llm.provider_info()
+    up = settings.upstream
+    if up is None:
+        return {**STANDALONE_CAPABILITIES, "llm": info, "mode": "standalone"}
+    try:
+        status, caps = up.get_json("/api/vibe/capabilities")
+        if status == 200 and isinstance(caps, dict):
+            return {**STANDALONE_CAPABILITIES, **caps, "acemusic": bool(caps.get("acemusic", True)), "llm": info,
+                    "mode": "sidecar"}
+        status, _ = up.get_json("/api/info")  # ACE Music without the sidecar: generation only
+        if status == 200:
+            return {**STANDALONE_CAPABILITIES, "acemusic": True, "llm": info, "mode": "acemusic"}
+    except (OSError, http.client.HTTPException):
+        pass
+    return {**STANDALONE_CAPABILITIES, "llm": info, "mode": "standalone"}
+
+
+# ---------------------------------------------------------------- caches and audio helpers
+class ByteLRUCache:
+    def __init__(self, max_bytes):
+        self.max_bytes = max_bytes
+        self.lock = threading.Lock()
+        self.items = collections.OrderedDict()
+        self.total = 0
+
+    def get(self, key):
+        with self.lock:
+            val = self.items.get(key)
+            if val is not None:
+                self.items.move_to_end(key)
+            return val
+
+    def put(self, key, data, headers):
+        with self.lock:
+            if key in self.items:
+                old_data, _ = self.items.pop(key)
+                self.total -= len(old_data)
+            if len(data) > self.max_bytes:
+                return
+            self.items[key] = (data, headers)
+            self.total += len(data)
+            while self.total > self.max_bytes and self.items:
+                _, (old_data, _) = self.items.popitem(last=False)
+                self.total -= len(old_data)
+
+
+_pcm_cache = ByteLRUCache(MAX_PCM_CACHE_BYTES)
+_asset_cache = ByteLRUCache(MAX_ASSET_CACHE_BYTES)
+
+
+def _is_stem_audio(path):
+    parts = path.split("/")
+    return len(parts) == 5 and parts[1] == "api" and parts[2] == "stems" and bool(parts[3]) and bool(parts[4])
+
+
+def _is_vibe_audio(path):
+    """/api/vibe/audio/<job id>: a finished Lego, Repaint or Cover render, written once and never changed."""
+    parts = path.split("/")
+    return len(parts) == 5 and parts[1:4] == ["api", "vibe", "audio"] and bool(parts[4])
+
+
+def decode_opus_to_f32(ffmpeg, opus_bytes, expected_len):
+    p = subprocess.run(
+        [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "ogg", "-i", "pipe:0",
+         "-f", "f32le", "-ar", "48000", "-ac", "2", "pipe:1"],
+        input=opus_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+    )
+    out = p.stdout
+    if len(out) > expected_len:
+        out = out[:expected_len]
+    elif len(out) < expected_len:
+        out = out + b"\x00" * (expected_len - len(out))
+    return out
+
+
+# ---------------------------------------------------------------- HTTP handler
+class StudioHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "Overtone"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    @property
+    def settings(self):
+        return self.server.settings
+
+    # ------------------------------------------------------------ small senders
+    def _send_bytes(self, status, data, ctype, extra=()):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        for k, v in extra:
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _send_json(self, status, obj):
+        self._send_bytes(status, json.dumps(obj).encode(), "application/json", [("Cache-Control", "no-store")])
+
+    def _drain_body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n > 0 else b""
+
+    # ------------------------------------------------------------ static UI
+    def _static_file(self):
+        """The UI file for this request, False when it is a UI path with no file, None when it is not a UI path."""
+        path = urllib.parse.unquote(self.path.split("?", 1)[0].split("#", 1)[0])
+        if path == "/":
+            rel = "index.html"
+        elif path.startswith(UI_PREFIXES):
+            rel = path.lstrip("/")
+        else:
+            return None
+        root = self.settings.web_root
+        full = os.path.realpath(os.path.join(root, rel))
+        if not full.startswith(root + os.sep) or not os.path.isfile(full):
+            return False
+        return full
+
+    def _serve_static(self, full):
+        if full is False:
+            self._send_bytes(404, b"not found\n", "text/plain")
+            return
+        st = os.stat(full)
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        ext = os.path.splitext(full)[1].lower()
+        immutable = ext in (".woff2", ".ttf") or f"{os.sep}samples{os.sep}" in full
+        cache_ctrl = "public, max-age=31536000, immutable" if immutable else "no-cache"
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_ctrl)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        with open(full, "rb") as f:
+            data = f.read()
+        ctype = STATIC_TYPES.get(ext) or mimetypes.guess_type(full)[0] or "application/octet-stream"
+        self._send_bytes(200, data, ctype, [("ETag", etag), ("Cache-Control", cache_ctrl)])
+
+    # ------------------------------------------------------------ cached upstream assets
+    def _is_pcm(self):
+        return "/pcm?" in self.path or self.path.endswith("/pcm")
+
+    def _asset_cache_key(self):
+        """Cache key + Cache-Control header for cacheable upstream assets, or (None, None)."""
+        path, _, query = self.path.partition("?")
+        if self.command in ("GET", "HEAD") and _is_stem_audio(path):
+            return ("GET:" + path, "public, max-age=86400")  # split stems never change; HEAD reuses the GET copy
+        if self.command in ("GET", "HEAD") and _is_vibe_audio(path):
+            # Lego / Repaint / Cover audio is immutable too; the key keeps ?format=flac apart from the Opus copy.
+            return ("GET:" + path + ("?" + query if query else ""), "public, max-age=86400")
+        if self.command == "GET":
+            if path == "/examples.json":
+                return ("GET:" + path, "public, max-age=86400")
+            if path.startswith("/api/sessions/") and path.endswith("/cover") and "v=draft" not in query:
+                return ("GET:" + self.path, "public, max-age=86400")
+        elif self.command == "POST":
+            if path.startswith("/api/sessions/") and path.endswith("/score"):
+                return ("POST:" + path, None)
+        return (None, None)
+
+    @staticmethod
+    def _is_audio_key(key):
+        path = key[4:].partition("?")[0] if key.startswith("GET:") else ""
+        return _is_stem_audio(path) or _is_vibe_audio(path)
+
+    def _send_cached(self, data, hdrs, cache_ctrl=None):
+        self.send_response(200)
+        has_cc = False
+        for k, v in hdrs:
+            if k.lower() == "cache-control":
+                if cache_ctrl:
+                    continue
+                has_cc = True
+            self.send_header(k, v)
+        if cache_ctrl and not has_cc:
+            self.send_header("Cache-Control", cache_ctrl)
+        self.send_header("X-Local-Cache", "HIT")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _send_range(self, data, hdrs, rng, cache_ctrl):
+        """Serve one 'bytes=a-b' range of a cached body as 206. False when the header is not a single range."""
+        m = re.fullmatch(r"\s*bytes=(\d*)-(\d*)\s*", rng)
+        if not m or (m.group(1) == "" and m.group(2) == ""):
+            return False
+        size = len(data)
+        if m.group(1) == "":
+            start, end = max(0, size - int(m.group(2))), size - 1
+        else:
+            start = int(m.group(1))
+            end = min(size - 1, int(m.group(2))) if m.group(2) else size - 1
+        if start >= size or start > end:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
+        part = data[start:end + 1]
+        self.send_response(206)
+        for k, v in hdrs:
+            if k.lower() not in ("cache-control", "content-range", "accept-ranges"):
+                self.send_header(k, v)
+        self.send_header("Cache-Control", cache_ctrl)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("X-Local-Cache", "HIT")
+        self.send_header("Content-Length", str(len(part)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(part)
+        return True
+
+    # ------------------------------------------------------------ routing
+    def _route(self):
+        path = self.path.split("?", 1)[0]
+        try:
+            if self.command == "POST" and path == "/api/vibe/chat":
+                self._vibe_chat()
+                return
+            if self.command in ("GET", "HEAD"):
+                static = self._static_file()
+                if static is not None:
+                    self._serve_static(static)
+                    return
+                if path == "/api/vibe/capabilities":
+                    self._send_json(200, capabilities(self.settings))
+                    return
+                if path in STANDALONE_REPLIES and self._standalone():
+                    self._send_json(200, STANDALONE_REPLIES[path])
+                    return
+            if self.settings.upstream is None:
+                self._drain_body()
+                self._send_json(503, {"error": "no audio backend is connected", "mode": "standalone"})
+                return
+            self._proxy()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _standalone(self):
+        up = self.settings.upstream
+        return up is None or up.is_down()
+
+    def _proxy(self):
+        up = self.settings.upstream
+        path, _, query = self.path.partition("?")
+        upstream_path = self.path
+        if self.command in ("GET", "HEAD") and path in ("/legacy", "/legacy/"):
+            upstream_path = "/" + ("?" + query if query else "")  # the backend's own page
+
+        is_pcm = self.command == "GET" and self._is_pcm()
+        pcm_cc = "public, max-age=31536000, immutable" if (is_pcm and "mix=track" in self.path) else None
+        if is_pcm:
+            hit = _pcm_cache.get(self.path)
+            if hit is not None:
+                self._send_cached(hit[0], hit[1], pcm_cc)
+                return
+
+        asset_key, asset_cc = self._asset_cache_key()
+        if asset_key is not None:
+            hit = _asset_cache.get(asset_key)
+            if hit is not None:
+                self._drain_body()  # keep a keep-alive connection clean before replying
+                rng = self.headers.get("Range")
+                if rng and self._is_audio_key(asset_key) and self._send_range(hit[0], hit[1], rng, asset_cc):
+                    return
+                self._send_cached(hit[0], hit[1], asset_cc)
+                return
+
+        body = None
+        if "Content-Length" in self.headers:
+            body = self._drain_body()
+
+        fwd_headers = {k: v for k, v in self.headers.items()
+                       if k.lower() not in ("host", "connection", "proxy-connection", "accept-encoding")}
+        fwd_headers["Host"] = up.netloc
+        want_opus = is_pcm and self.settings.upstream_kind == "sidecar" and bool(self.settings.ffmpeg)
+        if want_opus:
+            fwd_headers["X-Accept-Opus"] = "1"
+        # Cacheable audio: fetch the whole file once (no Range upstream), cache it, then answer the range locally.
+        want_range = None
+        if asset_key is not None and self._is_audio_key(asset_key) and self.command == "GET":
+            want_range = next((v for k, v in fwd_headers.items() if k.lower() == "range"), None)
+            for k in [k for k in fwd_headers if k.lower() in ("range", "if-range")]:
+                del fwd_headers[k]
+
+        try:
+            conn = up.connect()
+        except OSError:
+            if self.command in ("GET", "HEAD") and path in STANDALONE_REPLIES:
+                self._send_json(200, STANDALONE_REPLIES[path])
+            else:
+                self._send_json(503, {"error": "the audio backend is not reachable", "mode": "standalone"})
+            return
+        try:
+            conn.request(self.command, upstream_path, body=body, headers=fwd_headers)
+            resp = conn.getresponse()
+
+            if resp.status in (502, 503, 504) and path in STANDALONE_REPLIES and self.command in ("GET", "HEAD"):
+                resp.read()  # the sidecar is up but ACE Music behind it is not
+                self._send_json(200, STANDALONE_REPLIES[path])
+                return
+
+            if want_opus and resp.status == 200 and resp.getheader("X-Opus-Encoded") == "1":
+                opus_bytes = resp.read()
+                pcm = decode_opus_to_f32(self.settings.ffmpeg, opus_bytes, int(resp.getheader("X-PCM-Bytes", "0")))
+                out_hdrs = [(k, v) for k, v in resp.getheaders() if k.lower() not in (
+                    "content-length", "transfer-encoding", "connection", "x-opus-encoded", "x-pcm-bytes", "server",
+                    "date", "cache-control")]
+                _pcm_cache.put(self.path, pcm, out_hdrs)
+                extra = out_hdrs + ([("Cache-Control", pcm_cc)] if pcm_cc else []) + [("X-Local-Cache", "MISS")]
+                self.send_response(200)
+                for k, v in extra:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(pcm)))
+                self.end_headers()
+                self.wfile.write(pcm)
+                return
+
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            is_stream = "text/event-stream" in ctype or resp.getheader("Transfer-Encoding", "").lower() == "chunked"
+
+            if not is_stream:
+                data = resp.read()
+                out_hdrs = [(k, v) for k, v in resp.getheaders()
+                            if k.lower() not in ("content-length", "transfer-encoding", "connection", "server", "date")]
+                if is_pcm and resp.status == 200 and len(data) > 0:
+                    _pcm_cache.put(self.path, data, out_hdrs)
+                elif asset_key is not None and resp.status == 200 and len(data) > 0:
+                    _asset_cache.put(asset_key, data, out_hdrs)
+                    if want_range and self._send_range(data, out_hdrs, want_range, asset_cc):
+                        return
+                self.send_response(resp.status, resp.reason)
+                for k, v in out_hdrs:
+                    if asset_cc and k.lower() == "cache-control":
+                        continue
+                    self.send_header(k, v)
+                if asset_cc and resp.status == 200:
+                    self.send_header("Cache-Control", asset_cc)
+                if pcm_cc and resp.status == 200:
+                    self.send_header("Cache-Control", pcm_cc)
+                # A HEAD reply has no body: keep the length the backend announced.
+                upstream_len = resp.getheader("Content-Length") if self.command == "HEAD" else None
+                self.send_header("Content-Length", upstream_len or str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                return
+
+            # Streaming (SSE / chunked) passthrough without buffering
+            self.send_response(resp.status, resp.reason)
+            for k, v in resp.getheaders():
+                if k.lower() in ("transfer-encoding", "connection", "content-length", "server", "date"):
+                    continue
+                self.send_header(k, v)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            while True:
+                chunk = resp.read(4096) if "text/event-stream" not in ctype else resp.read1(1024)
+                if not chunk:
+                    break
+                self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            try:
+                self._send_bytes(502, f"proxy error: {e}\n".encode(), "text/plain")
+            except Exception:
+                pass
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------ AI Producer SSE
+    def _sse(self, event, data):
+        payload = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
+        self.wfile.write(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n")
+        self.wfile.flush()
+
+    def _vibe_chat(self):
+        try:
+            req = json.loads(self._drain_body() or b"{}")
+            if not isinstance(req, dict):
+                raise ValueError("body must be a JSON object")
+        except ValueError as e:
+            self._send_json(400, {"error": f"bad request: {e}"})
+            return
+        messages = req.get("messages") if isinstance(req.get("messages"), list) else []
+        user_prompt = prompt.build_prompt(messages, req.get("songIr"), req.get("catalog"), req.get("context"))
+        info = llm.provider_info()
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        t0 = time.time()
+        blocks = prompt.BlockStream()
+        failed = False
+        stream = llm.stream_chat(prompt.PRODUCER_PROMPT, user_prompt)
+        try:
+            self._sse("status", {"state": "thinking", "provider": info["provider"], "model": info["model"]})
+            try:
+                for chunk in stream:
+                    self._sse("delta", {"text": chunk})
+                    for event, payload in blocks.feed(chunk):
+                        self._sse(event, payload)
+            except llm.LLMError as e:
+                failed = True
+                self._sse("error", {"message": str(e)})
+            if not failed and blocks.unclosed():
+                self._sse("error", {"message": "an action block was not closed"})
+            self._sse("done", {"ok": not failed, "seconds": round(time.time() - t0, 2), "patches": blocks.emitted,
+                               "provider": info["provider"], "model": info["model"]})
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            try:
+                self._sse("error", {"message": f"server error: {e}"})
+                self._sse("done", {"ok": False, "seconds": round(time.time() - t0, 2), "patches": blocks.emitted})
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except Exception:
+                pass
+        finally:
+            close = getattr(stream, "close", None)
+            if close:
+                close()  # stops a CLI child process when the browser goes away
+
+    do_GET = _route
+    do_POST = _route
+    do_PUT = _route
+    do_DELETE = _route
+    do_PATCH = _route
+    do_HEAD = _route
+    do_OPTIONS = _route
+
+
+class StudioServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, settings):
+        self.settings = settings
+        family = socket.AF_INET6 if ":" in settings.host else socket.AF_INET
+        self.address_family = family
+        super().__init__((settings.host, settings.port), StudioHandler)
+
+
+def main():
+    envfile.load_repo_env()
+    settings = Settings.from_env()
+    srv = StudioServer(settings)
+    info = llm.provider_info()
+    backend = f"{settings.upstream_kind} at {settings.upstream.url}" if settings.upstream else "none (standalone)"
+    print(f"Overtone studio on http://{settings.host}:{srv.server_address[1]}  backend: {backend}  "
+          f"llm: {info['provider'] or 'none'}{' ' + info['model'] if info['model'] else ''}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

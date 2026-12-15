@@ -1,0 +1,2 @@
+Salamander Grand Piano V3 by Alexander Holm, CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/).
+MP3 set as published by Tone.js: https://tonejs.github.io/audio/salamander/ (21 notes, A1..A6 every 3 semitones).

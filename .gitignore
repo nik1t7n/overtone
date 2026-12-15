@@ -1,0 +1,21 @@
+# local configuration and secrets
+.env
+.env.local
+
+# runtime data written by the sidecar (stems cache, ACE-Step jobs)
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node
+node_modules/
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/
+*.swp

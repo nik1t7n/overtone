@@ -1,0 +1,876 @@
+// Song IR: the one musical model of a Vibe project, its patches, its git-style history and its exporters.
+// Time: notes in beats (quarter notes) from the song start, drum hits in sixteenth steps from the song start.
+// Guardrails only stop crashes (non-numbers, MIDI 0..127, BPM 40..220) and protect locked layers; every
+// musical choice inside those bounds is left to the producer.
+import { toABC } from "./abc.js";
+import { INSTRUMENT_MAP, normalizeInstrument } from "./sound.js";
+import { DRUM_KIT_MAP, DRUM_VOICES } from "./drums.js";
+
+export const STORAGE_KEY = "studio.vibe.v1";
+const DRUM_SET = new Set(DRUM_VOICES);
+const MAX_COMMITS = 80;
+
+const num = (v, fallback) => (typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v)) ? Number(v) : fallback);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const str = (v, fallback = "") => (typeof v === "string" ? v : v == null ? fallback : String(v));
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const slug = (s) => str(s).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 32);
+
+export function meterBeats(meter) {
+  const m = str(meter, "4/4").match(/(\d+)\s*\/\s*(\d+)/);
+  if (!m) return 4;
+  const n = clamp(num(Number(m[1]), 4), 1, 32), d = clamp(num(Number(m[2]), 4), 1, 32);
+  return (n * 4) / d;
+}
+export const stepsPerBar = (ir) => Math.round(meterBeats(ir.meter) * 4);
+export const totalBars = (ir) => ir.sections.reduce((a, s) => a + s.bars, 0);
+export const totalBeats = (ir) => totalBars(ir) * meterBeats(ir.meter);
+
+// Start and end (in beats) of every section, in song order.
+export function sectionSpans(ir) {
+  const bpb = meterBeats(ir.meter);
+  let at = 0;
+  return ir.sections.map((s) => { const span = { ...s, start: at, end: at + s.bars * bpb, startBar: at / bpb }; at = span.end; return span; });
+}
+
+export function createSong() {
+  return normalize({
+    id: `song-${Date.now().toString(36)}`,
+    title: "Untitled Vibe", bpm: 90, key: "A minor", meter: "4/4",
+    vibeDna: "",
+    sections: [
+      { id: "intro", name: "Intro", bars: 4 },
+      { id: "verse", name: "Verse", bars: 8 },
+      { id: "pre", name: "Pre", bars: 4 },
+      { id: "chorus", name: "Chorus", bars: 8 },
+    ],
+    layers: [],
+  });
+}
+
+export const isStem = (l) => l?.sourceMode === "stem";
+const isDrumLayer = (l) => !isStem(l) && (l.role === "drums" || l.instrument === "drums" || Boolean(l.drumKit && !INSTRUMENT_MAP[l.instrument]));
+export const isDrums = isDrumLayer;
+
+function cleanNote(n) {
+  if (!n || typeof n !== "object") return null;
+  const pitch = num(n.pitch, NaN), start = num(n.start, NaN), dur = num(n.dur, NaN);
+  if (!Number.isFinite(pitch) || !Number.isFinite(start) || !Number.isFinite(dur)) return null;
+  return { pitch: clamp(Math.round(pitch), 0, 127), start: Math.max(0, start), dur: clamp(dur, 1 / 64, 4096), vel: clamp(Math.round(num(n.vel, 96)), 1, 127) };
+}
+
+function cleanHit(h) {
+  if (!h || typeof h !== "object") return null;
+  const step = num(h.step, NaN);
+  const drum = str(h.drum).toLowerCase();
+  if (!Number.isFinite(step) || !DRUM_SET.has(drum)) return null;
+  return { step: Math.max(0, Math.round(step)), drum, vel: clamp(Math.round(num(h.vel, 100)), 1, 127) };
+}
+
+function cleanLayer(raw, index = 0) {
+  const l = raw && typeof raw === "object" ? raw : {};
+  const drums = isDrumLayer(l);
+  const id = slug(l.id) || slug(l.name) || `layer-${index + 1}`;
+  if (isStem(l)) {
+    // Studio audio (a Demucs stem, an ACE-Step Lego layer or a Repaint): no notes, only where the audio lives,
+    // where it sits on the timeline and how loud it is in the mix.
+    const kind = ["stem", "lego", "repaint"].includes(l.kind) ? l.kind : "stem";
+    const region = l.region && Number.isFinite(+l.region.start) && Number.isFinite(+l.region.end) ? { start: +l.region.start, end: +l.region.end } : null;
+    return {
+      id, name: str(l.name, id).slice(0, 40) || id, role: "stem", instrument: "stem", drumKit: null,
+      locked: Boolean(l.locked), muted: Boolean(l.muted), solo: Boolean(l.solo),
+      volume: clamp(num(l.volume, 0.8), 0, 1), swing: 0, promptPhrase: str(l.promptPhrase).slice(0, 200),
+      sourceMode: "stem", stemUrl: str(l.stemUrl), stemName: str(l.stemName, id).slice(0, 24),
+      sessionId: str(l.sessionId).slice(0, 64), duration: clamp(num(l.duration, 0), 0, 3600),
+      peakDb: num(l.peakDb, null), rmsDb: num(l.rmsDb, null), notes: [], drumHits: [],
+      kind, offsetSec: clamp(num(l.offsetSec, 0), 0, 3600), jobId: str(l.jobId).slice(0, 64), flacUrl: str(l.flacUrl).slice(0, 200), region,
+    };
+  }
+  return {
+    id,
+    name: str(l.name, id).slice(0, 40) || id,
+    role: str(l.role, drums ? "drums" : "melody").slice(0, 24),
+    instrument: drums ? "drums" : normalizeInstrument(str(l.instrument, "piano")),
+    drumKit: drums ? (DRUM_KIT_MAP[l.drumKit] ? l.drumKit : "lofi") : null,
+    locked: Boolean(l.locked), muted: Boolean(l.muted), solo: Boolean(l.solo),
+    volume: clamp(num(l.volume, 0.8), 0, 1),
+    swing: clamp(num(l.swing, 0), 0, 1),
+    promptPhrase: str(l.promptPhrase).slice(0, 200),
+    sourceMode: l.sourceMode === "stem" ? "stem" : "draft",
+    stemUrl: l.sourceMode === "stem" ? str(l.stemUrl) : "",
+    notes: drums ? [] : (Array.isArray(l.notes) ? l.notes.map(cleanNote).filter(Boolean) : []),
+    drumHits: drums ? (Array.isArray(l.drumHits) ? l.drumHits.map(cleanHit).filter(Boolean) : []) : [],
+  };
+}
+
+function cleanSections(list) {
+  const out = [];
+  const seen = new Set();
+  for (const [i, s] of (Array.isArray(list) ? list : []).entries()) {
+    if (!s || typeof s !== "object") continue;
+    let id = slug(s.id) || slug(s.name) || `s${i + 1}`;
+    while (seen.has(id)) id += "-2";
+    seen.add(id);
+    out.push({ id, name: str(s.name, id).slice(0, 24) || id, bars: clamp(Math.round(num(s.bars, 4)), 1, 256) });
+  }
+  return out.length ? out : [{ id: "loop", name: "Loop", bars: 8 }];
+}
+
+// A well-formed IR from anything (old saves, model output). Never throws.
+export function normalize(raw) {
+  const ir = raw && typeof raw === "object" ? raw : {};
+  const layers = [];
+  const ids = new Set();
+  for (const [i, l] of (Array.isArray(ir.layers) ? ir.layers : []).entries()) {
+    const c = cleanLayer(l, i);
+    while (ids.has(c.id)) c.id += "-2";
+    ids.add(c.id); layers.push(c);
+  }
+  return {
+    id: str(ir.id) || `song-${Date.now().toString(36)}`,
+    title: str(ir.title, "Untitled Vibe").slice(0, 80) || "Untitled Vibe",
+    bpm: clamp(Math.round(num(ir.bpm, 90) * 10) / 10, 40, 220),
+    key: str(ir.key, "A minor").slice(0, 24) || "A minor",
+    meter: /^\s*\d+\s*\/\s*\d+\s*$/.test(str(ir.meter)) ? str(ir.meter).replace(/\s/g, "") : "4/4",
+    vibeDna: str(ir.vibeDna).slice(0, 1200),
+    lyrics: str(ir.lyrics).slice(0, 8000),
+    sections: cleanSections(ir.sections),
+    layers,
+    stemSet: cleanStemSet(ir.stemSet),
+    mixSource: ["draft", "stem"].includes(ir.mixSource) ? ir.mixSource : "all",
+  };
+}
+
+// The last Demucs split of this project's studio track: every stem, loaded or not.
+function cleanStemSet(raw) {
+  if (!raw || typeof raw !== "object" || !raw.sessionId || !Array.isArray(raw.stems)) return null;
+  return {
+    sessionId: str(raw.sessionId).slice(0, 64), title: str(raw.title).slice(0, 120), duration: clamp(num(raw.duration, 0), 0, 3600),
+    stems: raw.stems.filter((x) => x && x.name && x.url).slice(0, 12).map((x) => ({ name: str(x.name).slice(0, 24), url: str(x.url).slice(0, 300), active: Boolean(x.active), peakDb: num(x.peakDb ?? x.peak_db, null), rmsDb: num(x.rmsDb ?? x.rms_db, null) })),
+  };
+}
+
+// Song length in beats including studio stems that run past the arranged sections.
+export function timelineBeats(ir) {
+  const stemSec = Math.max(0, ...ir.layers.filter(isStem).map((l) => (l.offsetSec || 0) + (l.duration || 0)));
+  return Math.max(totalBeats(ir), (stemSec * ir.bpm) / 60);
+}
+
+// Repeat a pattern written from 0 through [0, spanLen). Notes are cut at the span end.
+function tileNotes(notes, patternBeats, spanLen) {
+  if (!(patternBeats > 0)) return notes.filter((n) => n.start < spanLen).map((n) => ({ ...n, dur: Math.min(n.dur, spanLen - n.start) }));
+  const base = notes.filter((n) => n.start < patternBeats);
+  const out = [];
+  for (let off = 0; off < spanLen - 1e-9; off += patternBeats) {
+    for (const n of base) {
+      const start = off + n.start;
+      if (start >= spanLen - 1e-9) continue;
+      out.push({ ...n, start, dur: Math.min(n.dur, spanLen - start) });
+    }
+  }
+  return out;
+}
+function tileHits(hits, patternSteps, spanSteps) {
+  if (!(patternSteps > 0)) return hits.filter((h) => h.step < spanSteps);
+  const base = hits.filter((h) => h.step < patternSteps);
+  const out = [];
+  for (let off = 0; off < spanSteps; off += patternSteps) for (const h of base) if (off + h.step < spanSteps) out.push({ ...h, step: off + h.step });
+  return out;
+}
+
+const layerLabel = (l) => (isDrumLayer(l) ? DRUM_KIT_MAP[l.drumKit]?.label : INSTRUMENT_MAP[l.instrument]?.label) || l.instrument;
+
+// ---------------------------------------------------------------- transform helpers
+const EPS = 1e-9;
+const signed = (n) => (n > 0 ? `+${n}` : String(n));
+const byStart = (a, b) => a.start - b.start || a.pitch - b.pitch;
+const byStep = (a, b) => a.step - b.step || a.drum.localeCompare(b.drum);
+
+// A section by id, or by its name in any case.
+export function findSection(ir, ref) {
+  const q = str(ref).trim();
+  if (!q) return null;
+  return sectionSpans(ir).find((s) => s.id === slug(q)) || sectionSpans(ir).find((s) => s.name.toLowerCase() === q.toLowerCase()) || null;
+}
+
+// The time span an op works on, in beats: a section, a bar range (startBar inclusive, endBar exclusive, 0-based),
+// or the whole song. Throws on a section that does not exist, so nothing lands in the wrong place.
+function opSpan(ir, op) {
+  if (op.sectionId != null && op.sectionId !== "") {
+    const s = findSection(ir, op.sectionId);
+    if (!s) throw new Error("no such section");
+    return { start: s.start, end: s.end, name: s.name, whole: false };
+  }
+  const bpb = meterBeats(ir.meter), total = totalBeats(ir);
+  if (op.startBar != null || op.endBar != null) {
+    const a = clamp(num(op.startBar, 0), 0, totalBars(ir)) * bpb, b = clamp(num(op.endBar, totalBars(ir)), 0, totalBars(ir)) * bpb;
+    if (!(b > a)) throw new Error("empty bar range");
+    return { start: a, end: b, name: `bars ${a / bpb + 1}-${b / bpb}`, whole: false };
+  }
+  return { start: 0, end: total, name: "", whole: true };
+}
+const noteIn = (n, sp) => n.start >= sp.start - EPS && n.start < sp.end - EPS;
+const hitIn = (h, sp) => h.step >= Math.round(sp.start * 4) && h.step < Math.round(sp.end * 4);
+
+// Same drum on the same step once (the louder one stays).
+function dedupeHits(hits) {
+  const m = new Map();
+  for (const h of hits) { const k = `${h.step}:${h.drum}`; const prev = m.get(k); if (!prev || h.vel > prev.vel) m.set(k, h); }
+  return [...m.values()].sort(byStep);
+}
+
+// Small deterministic noise in [-1, 1], so the same humanize gives the same result on every replay of a patch.
+function noise(seed) {
+  let h = 2166136261;
+  for (const c of seed) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); }
+  h ^= h >>> 13; h = Math.imul(h, 0x5bd1e995); h ^= h >>> 15;
+  return ((h >>> 0) / 4294967295) * 2 - 1;
+}
+
+// Grid as a beat length: "1/16" is a sixteenth note (0.25 beat), "1/12" an eighth-note triplet; a number is beats.
+function gridBeats(g) {
+  if (g == null || g === "") return 0.25;
+  const m = str(g).trim().match(/^1\s*\/\s*(\d+(?:\.\d+)?)$/);
+  const v = m ? 4 / Number(m[1]) : num(g, NaN);
+  if (!(v > 0)) throw new Error("bad grid");
+  return clamp(v, 1 / 64, 16);
+}
+
+// Key moved by semitones, spelled with the fewest accidentals for its mode.
+const SPELL_MAJOR = ["C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
+const SPELL_MINOR = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B"];
+const PC = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+export function transposeKey(key, semitones) {
+  const { tonic, acc, mode } = keyParts(key);
+  const pc = (((PC[tonic] + (acc === "#" ? 1 : acc === "b" ? -1 : 0) + Math.round(semitones)) % 12) + 12) % 12;
+  return `${(mode === "minor" ? SPELL_MINOR : SPELL_MAJOR)[pc]} ${mode}`;
+}
+
+// Rebuild every draft and drum layer after the section list changed. `plan` is the new section list, each entry
+// { section, src } where src is the old span it came from (null for a new, empty section). Each section keeps its
+// own notes; a note tail is cut at its section end when that section shrank or is followed by a different one.
+function remapSections(ir, plan) {
+  const bpb = meterBeats(ir.meter);
+  const oldSpans = sectionSpans(ir), oldTotal = totalBeats(ir);
+  let at = 0;
+  const moves = plan.map((e, i) => {
+    const len = e.section.bars * bpb;
+    const m = { src: e.src, start: at, len };
+    if (e.src) {
+      const oldNext = oldSpans[oldSpans.findIndex((s) => s.id === e.src.id) + 1]?.id ?? null;
+      const newNext = plan[i + 1]?.src?.id ?? (plan[i + 1] ? "#new" : null);
+      m.cut = len < e.src.end - e.src.start - EPS || oldNext !== newNext;
+    }
+    at += len;
+    return m;
+  });
+  const newTotal = at, tail = newTotal - oldTotal;
+  for (const l of ir.layers) {
+    if (isStem(l)) continue;
+    if (isDrumLayer(l)) {
+      const out = [];
+      for (const h of l.drumHits) {
+        if (h.step >= Math.round(oldTotal * 4)) { out.push({ ...h, step: h.step + Math.round(tail * 4) }); continue; }
+        const m = moves.find((x) => x.src && hitIn(h, x.src));
+        if (!m) continue;
+        const rel = h.step - Math.round(m.src.start * 4);
+        if (rel < Math.round(m.len * 4)) out.push({ ...h, step: Math.round(m.start * 4) + rel });
+      }
+      l.drumHits = dedupeHits(out);
+    } else {
+      const out = [];
+      for (const n of l.notes) {
+        if (n.start >= oldTotal - EPS) { out.push({ ...n, start: n.start + tail }); continue; }
+        const m = moves.find((x) => x.src && noteIn(n, x.src));
+        if (!m) continue;
+        const rel = n.start - m.src.start;
+        if (rel >= m.len - EPS) continue;
+        out.push({ ...n, start: m.start + rel, dur: m.cut ? Math.min(n.dur, m.len - rel) : n.dur });
+      }
+      l.notes = out.sort(byStart);
+    }
+  }
+  ir.sections = plan.map((e) => e.section);
+}
+
+// Does a locked layer hold anything inside [start, end)? Used before an edit that would delete it.
+function lockedContentIn(ir, sp) {
+  return ir.layers.filter((l) => l.locked && !isStem(l) && (isDrumLayer(l) ? l.drumHits.some((h) => hitIn(h, sp)) : l.notes.some((n) => noteIn(n, sp))));
+}
+
+// Apply a song-patch. Returns { ir, applied, skipped, badges, message }. The input IR is not mutated.
+export function applyPatch(input, patch) {
+  let ir = normalize(clone(input));
+  const p = patch && typeof patch === "object" ? patch : {};
+  const ops = Array.isArray(p.ops) ? p.ops : Array.isArray(p) ? p : [];
+  const override = p.overrideLocked === true;
+  const applied = [], skipped = [], badges = [];
+  let message = str(p.message).slice(0, 140);
+  const find = (id) => ir.layers.find((l) => l.id === slug(id));
+  const guard = (layer, op) => {
+    if (layer?.locked && !override) { skipped.push({ op: op.op, layerId: layer.id, reason: "locked" }); badges.push({ kind: "lock", text: `Kept ${layer.name}` }); return false; }
+    return true;
+  };
+  // The layers an op edits: one by id, or every draft/drum layer when layerId is missing or "all" (`melodic` keeps
+  // only note layers). Locked layers are kept and reported; studio audio has no notes to edit.
+  const targets = (op, { melodic = false } = {}) => {
+    const all = op.layerId == null || op.layerId === "" || str(op.layerId).toLowerCase() === "all";
+    if (all) return ir.layers.filter((l) => !isStem(l) && !(melodic && isDrumLayer(l))).filter((l) => guard(l, op));
+    const l = find(op.layerId);
+    if (!l) throw new Error("no such layer");
+    if (isStem(l)) throw new Error("studio audio has no notes");
+    if (melodic && isDrumLayer(l)) throw new Error("drum layer has no pitches");
+    return guard(l, op) ? [l] : [];
+  };
+  const uniqueId = (base) => { let id = slug(base) || "layer"; while (ir.layers.some((l) => l.id === id)) id = `${id}-2`.slice(-40); return id; };
+
+  for (const op of ops) {
+    if (!op || typeof op !== "object") continue;
+    try {
+      switch (op.op) {
+        case "set_meta": {
+          const before = ir;
+          const next = { ...ir };
+          for (const k of ["bpm", "key", "meter", "title", "vibeDna", "lyrics"]) if (op[k] !== undefined) next[k] = op[k];
+          if (Array.isArray(op.sections)) next.sections = op.sections;
+          ir = normalize(next);
+          if (ir.bpm !== before.bpm) badges.push({ kind: "meta", text: `${ir.bpm} BPM` });
+          if (ir.key !== before.key) badges.push({ kind: "meta", text: ir.key });
+          if (ir.meter !== before.meter) badges.push({ kind: "meta", text: ir.meter });
+          if (ir.lyrics !== before.lyrics) badges.push({ kind: "meta", text: ir.lyrics.trim() ? "Lyrics" : "Lyrics cleared" });
+          if (Array.isArray(op.sections)) badges.push({ kind: "meta", text: `${ir.sections.length} ${ir.sections.length === 1 ? "section" : "sections"}` });
+          applied.push(op); break;
+        }
+        case "upsert_layer": {
+          const raw = op.layer && typeof op.layer === "object" ? op.layer : op;
+          const id = slug(raw.id) || slug(raw.name);
+          const existing = id ? find(id) : null;
+          if (existing && !guard(existing, op)) break;
+          const merged = existing ? { ...existing, ...raw, id: existing.id } : { ...raw, id: id || undefined };
+          if (existing && isStem(existing)) Object.assign(merged, { sourceMode: "stem", stemUrl: existing.stemUrl, stemName: existing.stemName, sessionId: existing.sessionId, duration: existing.duration });
+          if (existing && !override) merged.locked = existing.locked;
+          if (existing) { merged.muted = raw.muted ?? existing.muted; merged.solo = raw.solo ?? existing.solo; }
+          let layer = cleanLayer(merged, ir.layers.length);
+          const loopBars = num(op.loopBars ?? raw.loopBars, 0);
+          if (loopBars > 0) {
+            const bpb = meterBeats(ir.meter);
+            if (isDrumLayer(layer)) layer.drumHits = tileHits(layer.drumHits, Math.round(loopBars * bpb * 4), Math.round(totalBeats(ir) * 4));
+            else layer.notes = tileNotes(layer.notes, loopBars * bpb, totalBeats(ir));
+          }
+          if (existing) ir.layers[ir.layers.indexOf(existing)] = layer; else ir.layers.push(layer);
+          badges.push(existing ? { kind: "edit", text: `${layer.name}`, layerId: layer.id } : { kind: "add", text: `${layer.name} · ${layerLabel(layer)}`, layerId: layer.id });
+          applied.push(op); break;
+        }
+        case "patch_section": {
+          const layer = find(op.layerId);
+          const span = findSection(ir, op.sectionId);
+          if (!layer || !span) { skipped.push({ op: op.op, layerId: op.layerId, reason: !layer ? "no such layer" : "no such section" }); break; }
+          if (!guard(layer, op)) break;
+          const len = span.end - span.start;
+          const loopBeats = num(op.loopBars, 0) * meterBeats(ir.meter);
+          if (isDrumLayer(layer)) {
+            const s0 = Math.round(span.start * 4), s1 = Math.round(span.end * 4);
+            const hits = tileHits((Array.isArray(op.drumHits) ? op.drumHits : []).map(cleanHit).filter(Boolean), Math.round(loopBeats * 4), s1 - s0);
+            layer.drumHits = [...layer.drumHits.filter((h) => h.step < s0 || h.step >= s1), ...hits.map((h) => ({ ...h, step: h.step + s0 }))].sort((a, b) => a.step - b.step);
+          } else {
+            const notes = tileNotes((Array.isArray(op.notes) ? op.notes : []).map(cleanNote).filter(Boolean), loopBeats, len);
+            layer.notes = [...layer.notes.filter((n) => n.start < span.start - 1e-9 || n.start >= span.end - 1e-9), ...notes.map((n) => ({ ...n, start: n.start + span.start }))].sort((a, b) => a.start - b.start);
+          }
+          badges.push({ kind: "edit", text: `${layer.name} · ${span.name}`, layerId: layer.id });
+          applied.push(op); break;
+        }
+        case "set_instrument": {
+          const layer = find(op.layerId);
+          if (!layer) { skipped.push({ op: op.op, layerId: op.layerId, reason: "no such layer" }); break; }
+          if (!guard(layer, op)) break;
+          if (isDrumLayer(layer)) { if (DRUM_KIT_MAP[op.drumKit]) layer.drumKit = op.drumKit; }
+          else if (op.instrument) layer.instrument = normalizeInstrument(op.instrument);
+          badges.push({ kind: "edit", text: `${layer.name} · ${layerLabel(layer)}`, layerId: layer.id });
+          applied.push(op); break;
+        }
+        case "remove_layer": {
+          const layer = find(op.layerId);
+          if (!layer) { skipped.push({ op: op.op, layerId: op.layerId, reason: "no such layer" }); break; }
+          if (!guard(layer, op)) break;
+          ir.layers = ir.layers.filter((l) => l !== layer);
+          badges.push({ kind: "remove", text: layer.name });
+          applied.push(op); break;
+        }
+        case "set_lyrics": {
+          const before = ir.lyrics;
+          ir = normalize({ ...ir, lyrics: op.lyrics });
+          if (ir.lyrics !== before) badges.push({ kind: "meta", text: ir.lyrics.trim() ? "Lyrics" : "Lyrics cleared" });
+          applied.push(op); break;
+        }
+        case "transpose": {
+          const semi = Math.round(num(op.semitones, 0));
+          if (!semi) throw new Error("semitones must be a non-zero integer");
+          const sp = opSpan(ir, op);
+          const list = targets(op, { melodic: true });
+          for (const l of list) {
+            l.notes = l.notes.map((n) => (noteIn(n, sp) ? { ...n, pitch: clamp(n.pitch + semi, 0, 127) } : n));
+            badges.push({ kind: "edit", text: `${l.name} · ${signed(semi)} semitones${sp.name ? ` ${sp.name}` : ""}`, layerId: l.id });
+          }
+          const all = op.layerId == null || op.layerId === "" || str(op.layerId).toLowerCase() === "all";
+          // The key follows only when every note moved: a locked melody left behind would contradict a new key.
+          const heldBack = ir.layers.some((l) => !isStem(l) && !isDrumLayer(l) && l.notes.length && !list.includes(l));
+          if (all && sp.whole && op.updateKey !== false) {
+            if (heldBack) skipped.push({ op: op.op, reason: `key kept at ${ir.key}: a locked layer did not move` });
+            else { ir.key = transposeKey(ir.key, semi); badges.push({ kind: "meta", text: ir.key }); }
+          }
+          if (!list.length && !(all && sp.whole)) break;
+          applied.push(op); break;
+        }
+        case "scale_time": {
+          const f = num(op.factor, NaN);
+          if (!(f > 0)) throw new Error("factor must be positive");
+          const factor = clamp(f, 1 / 16, 16);
+          const sp = opSpan(ir, op);
+          const list = targets(op);
+          for (const l of list) {
+            if (isDrumLayer(l)) {
+              const s0 = Math.round(sp.start * 4), s1 = Math.round(sp.end * 4);
+              const moved = l.drumHits.filter((h) => hitIn(h, sp)).map((h) => ({ ...h, step: s0 + Math.round((h.step - s0) * factor) })).filter((h) => h.step < s1);
+              l.drumHits = dedupeHits([...l.drumHits.filter((h) => !hitIn(h, sp)), ...moved]);
+            } else {
+              const moved = l.notes.filter((n) => noteIn(n, sp)).map((n) => ({ ...n, start: sp.start + (n.start - sp.start) * factor, dur: n.dur * factor }))
+                .filter((n) => n.start < sp.end - EPS).map((n) => ({ ...n, dur: Math.max(1 / 64, Math.min(n.dur, sp.end - n.start)) }));
+              l.notes = [...l.notes.filter((n) => !noteIn(n, sp)), ...moved].sort(byStart);
+            }
+            badges.push({ kind: "edit", text: `${l.name} · ${factor > 1 ? "half" : "double"}-time x${+factor.toFixed(3)}${sp.name ? ` ${sp.name}` : ""}`, layerId: l.id });
+          }
+          if (list.length) applied.push(op); break;
+        }
+        case "shift_notes": {
+          const beats = op.beats != null ? num(op.beats, NaN) : num(op.steps, NaN) / 4;
+          if (!Number.isFinite(beats) || !beats) throw new Error("beats or steps must be a non-zero number");
+          const sp = opSpan(ir, op);
+          const list = targets(op);
+          for (const l of list) {
+            if (isDrumLayer(l)) {
+              const d = Math.round(beats * 4), s0 = Math.round(sp.start * 4), s1 = Math.round(sp.end * 4);
+              const moved = l.drumHits.filter((h) => hitIn(h, sp)).map((h) => ({ ...h, step: h.step + d })).filter((h) => h.step >= s0 && h.step < s1);
+              l.drumHits = dedupeHits([...l.drumHits.filter((h) => !hitIn(h, sp)), ...moved]);
+            } else {
+              const moved = l.notes.filter((n) => noteIn(n, sp)).map((n) => ({ ...n, start: n.start + beats }))
+                .filter((n) => n.start >= sp.start - EPS && n.start < sp.end - EPS).map((n) => ({ ...n, dur: Math.max(1 / 64, Math.min(n.dur, sp.end - n.start)) }));
+              l.notes = [...l.notes.filter((n) => !noteIn(n, sp)), ...moved].sort(byStart);
+            }
+            badges.push({ kind: "edit", text: `${l.name} · shift ${signed(+beats.toFixed(3))} beats${sp.name ? ` ${sp.name}` : ""}`, layerId: l.id });
+          }
+          if (list.length) applied.push(op); break;
+        }
+        case "adjust_velocity": {
+          const scale = num(op.scale, null), delta = num(op.delta, null), from = num(op.fromVel, null), to = num(op.toVel, null);
+          const human = clamp(num(op.humanize, 0), 0, 1);
+          const ramp = from != null && to != null;
+          if (scale == null && delta == null && !ramp && !human) throw new Error("give scale, delta, fromVel and toVel, or humanize");
+          const sp = opSpan(ir, op);
+          const len = Math.max(EPS, sp.end - sp.start);
+          const list = targets(op);
+          const vel = (v, t, seed) => {
+            if (ramp) v = from + (to - from) * clamp(t, 0, 1);
+            if (scale != null) v *= scale;
+            if (delta != null) v += delta;
+            if (human) v += noise(`v${seed}`) * 12 * human;
+            return clamp(Math.round(v), 1, 127);
+          };
+          for (const l of list) {
+            if (isDrumLayer(l)) {
+              l.drumHits = l.drumHits.map((h, i) => (hitIn(h, sp) ? { ...h, vel: vel(h.vel, (h.step / 4 - sp.start) / len, `${l.id}:${i}`) } : h));
+            } else {
+              l.notes = l.notes.map((n, i) => {
+                if (!noteIn(n, sp)) return n;
+                const seed = `${l.id}:${i}:${n.start}:${n.pitch}`;
+                const start = human ? clamp(n.start + noise(`t${seed}`) * 0.03 * human, sp.start, sp.end - 1 / 64) : n.start;
+                return { ...n, start: Math.max(0, start), vel: vel(n.vel, (n.start - sp.start) / len, seed) };
+              }).sort(byStart);
+            }
+            const what = ramp ? `${Math.round(from)}-${Math.round(to)} vel` : human && scale == null && delta == null ? "humanize" : "velocity";
+            badges.push({ kind: "edit", text: `${l.name} · ${what}${sp.name ? ` ${sp.name}` : ""}`, layerId: l.id });
+          }
+          if (list.length) applied.push(op); break;
+        }
+        case "quantize": {
+          const g = gridBeats(op.grid);
+          const strength = clamp(num(op.strength, 1), 0, 1);
+          const sp = opSpan(ir, op);
+          const list = targets(op);
+          for (const l of list) {
+            if (isDrumLayer(l)) {
+              const gs = g * 4;
+              if (gs > 1 + EPS) l.drumHits = dedupeHits(l.drumHits.map((h) => (hitIn(h, sp) ? { ...h, step: Math.max(0, Math.round(h.step + (Math.round(h.step / gs) * gs - h.step) * strength)) } : h)));
+            } else {
+              l.notes = l.notes.map((n) => (noteIn(n, sp) ? { ...n, start: Math.max(0, n.start + (Math.round(n.start / g) * g - n.start) * strength) } : n)).sort(byStart);
+            }
+            badges.push({ kind: "edit", text: `${l.name} · quantize${sp.name ? ` ${sp.name}` : ""}`, layerId: l.id });
+          }
+          if (list.length) applied.push(op); break;
+        }
+        case "duplicate_layer": {
+          const src = find(op.layerId);
+          if (!src) throw new Error("no such layer");
+          if (isStem(src)) throw new Error("studio audio cannot be duplicated");
+          const copy = clone(src);
+          copy.id = uniqueId(op.newId || op.name || `${src.id}-copy`);
+          copy.name = str(op.name, `${src.name} Copy`).slice(0, 40) || `${src.name} Copy`;
+          copy.locked = false; copy.solo = false; copy.muted = false;
+          if (isDrumLayer(src)) { if (DRUM_KIT_MAP[op.drumKit]) copy.drumKit = op.drumKit; }
+          else {
+            if (op.instrument) copy.instrument = normalizeInstrument(op.instrument);
+            const semi = Math.round(num(op.transpose, 0));
+            if (semi) copy.notes = copy.notes.map((n) => ({ ...n, pitch: clamp(n.pitch + semi, 0, 127) }));
+          }
+          if (op.volume != null) copy.volume = clamp(num(op.volume, copy.volume), 0, 1);
+          const layer = cleanLayer(copy, ir.layers.length);
+          ir.layers.splice(ir.layers.indexOf(src) + 1, 0, layer);
+          badges.push({ kind: "add", text: `${layer.name} · ${layerLabel(layer)}`, layerId: layer.id });
+          applied.push(op); break;
+        }
+        case "split_layer_by_pitch": {
+          const src = find(op.layerId);
+          if (!src) throw new Error("no such layer");
+          if (isStem(src) || isDrumLayer(src)) throw new Error("only a note layer can be split by pitch");
+          const keep = op.keepOriginal === true;
+          if (!keep && !guard(src, op)) break;
+          const at = clamp(Math.round(num(op.splitPitch, 60)), 1, 127);
+          const hi = src.notes.filter((n) => n.pitch >= at), lo = src.notes.filter((n) => n.pitch < at);
+          if (!hi.length || !lo.length) throw new Error(`all notes are ${hi.length ? "at or above" : "below"} the split pitch`);
+          const part = (notes, name, instrument, suffix) => cleanLayer({ ...clone(src), id: uniqueId(`${src.id}-${suffix}`), name: str(name, `${src.name} ${suffix === "upper" ? "High" : "Low"}`).slice(0, 40),
+            instrument: instrument ? normalizeInstrument(instrument) : src.instrument, notes, locked: false, solo: false }, ir.layers.length);
+          const upper = part(hi, op.upperName, op.upperInstrument, "upper");
+          ir.layers.push(upper); // reserve its id before the lower part picks one
+          const lower = part(lo, op.lowerName, op.lowerInstrument, "lower");
+          ir.layers.pop();
+          const i = ir.layers.indexOf(src);
+          ir.layers.splice(i + (keep ? 1 : 0), keep ? 0 : 1, upper, lower);
+          badges.push({ kind: "add", text: `${upper.name} · ${layerLabel(upper)}`, layerId: upper.id }, { kind: "add", text: `${lower.name} · ${layerLabel(lower)}`, layerId: lower.id });
+          if (!keep) badges.push({ kind: "remove", text: src.name });
+          applied.push(op); break;
+        }
+        case "copy_section": {
+          const from = findSection(ir, op.fromSectionId), to = findSection(ir, op.toSectionId);
+          if (!from || !to) throw new Error("no such section");
+          if (from.id === to.id) throw new Error("source and target are the same section");
+          const merge = op.mode === "merge";
+          const list = targets(op);
+          const fromLen = from.end - from.start, toLen = to.end - to.start;
+          for (const l of list) {
+            if (isDrumLayer(l)) {
+              const s0 = Math.round(from.start * 4), t0 = Math.round(to.start * 4);
+              const hits = tileHits(l.drumHits.filter((h) => hitIn(h, from)).map((h) => ({ ...h, step: h.step - s0 })), Math.round(fromLen * 4), Math.round(toLen * 4)).map((h) => ({ ...h, step: h.step + t0 }));
+              l.drumHits = dedupeHits([...l.drumHits.filter((h) => merge || !hitIn(h, to)), ...hits]);
+            } else {
+              const notes = tileNotes(l.notes.filter((n) => noteIn(n, from)).map((n) => ({ ...n, start: n.start - from.start })), fromLen, toLen).map((n) => ({ ...n, start: n.start + to.start }));
+              const kept = l.notes.filter((n) => merge || !noteIn(n, to));
+              l.notes = [...kept, ...notes.filter((n) => !kept.some((k) => k.pitch === n.pitch && Math.abs(k.start - n.start) < EPS))].sort(byStart);
+            }
+            badges.push({ kind: "edit", text: `${l.name} · ${from.name} to ${to.name}`, layerId: l.id });
+          }
+          if (list.length) applied.push(op); break;
+        }
+        case "clear_section": {
+          const sec = findSection(ir, op.sectionId);
+          if (!sec) throw new Error("no such section");
+          const list = targets(op);
+          for (const l of list) {
+            if (isDrumLayer(l)) l.drumHits = l.drumHits.filter((h) => !hitIn(h, sec));
+            else l.notes = l.notes.filter((n) => !noteIn(n, sec));
+            badges.push({ kind: "edit", text: `${l.name} · cleared ${sec.name}`, layerId: l.id });
+          }
+          if (list.length) applied.push(op); break;
+        }
+        case "edit_sections": {
+          const spans = sectionSpans(ir);
+          const plan = spans.map((s) => ({ section: { id: s.id, name: s.name, bars: s.bars }, src: s }));
+          const action = str(op.action).toLowerCase();
+          const sec = action === "insert" ? null : findSection(ir, op.sectionId);
+          if (action !== "insert" && !sec) throw new Error("no such section");
+          const idx = sec ? spans.findIndex((s) => s.id === sec.id) : -1;
+          const blocked = (sp) => { const held = override ? [] : lockedContentIn(ir, sp); if (held.length) { for (const l of held) guard(l, op); return true; } return false; };
+          if (action === "insert") {
+            const name = str(op.name, "Section").slice(0, 24) || "Section";
+            let id = slug(op.sectionId) || slug(name) || "section";
+            while (plan.some((e) => e.section.id === id)) id = `${id}-2`;
+            const at = clamp(Math.round(num(op.index, plan.length)), 0, plan.length);
+            plan.splice(at, 0, { section: { id, name, bars: clamp(Math.round(num(op.bars, 4)), 1, 256) }, src: null });
+            remapSections(ir, plan);
+            badges.push({ kind: "meta", text: `Inserted ${name}` });
+          } else if (action === "delete") {
+            if (plan.length < 2) throw new Error("a song needs at least one section");
+            if (blocked(sec)) break;
+            plan.splice(idx, 1);
+            remapSections(ir, plan);
+            badges.push({ kind: "meta", text: `Deleted ${sec.name}` });
+          } else if (action === "move") {
+            const to = clamp(Math.round(num(op.toIndex, NaN)), 0, plan.length - 1);
+            if (!Number.isFinite(to)) throw new Error("toIndex is required");
+            if (to === idx) break;
+            const [e] = plan.splice(idx, 1); plan.splice(to, 0, e);
+            remapSections(ir, plan);
+            badges.push({ kind: "meta", text: `Moved ${sec.name}` });
+          } else if (action === "resize") {
+            const bars = clamp(Math.round(num(op.bars, NaN)), 1, 256);
+            if (!Number.isFinite(bars)) throw new Error("bars is required");
+            if (bars === sec.bars) break;
+            if (bars < sec.bars && blocked({ start: sec.start + bars * meterBeats(ir.meter), end: sec.end })) break;
+            plan[idx].section.bars = bars;
+            remapSections(ir, plan);
+            badges.push({ kind: "meta", text: `${sec.name} ${bars} ${bars === 1 ? "bar" : "bars"}` });
+          } else if (action === "rename") {
+            const name = str(op.name).trim().slice(0, 24);
+            if (!name) throw new Error("name is required");
+            ir.sections[idx] = { ...ir.sections[idx], name };
+            badges.push({ kind: "meta", text: `${sec.name} renamed ${name}` });
+          } else throw new Error("action must be insert, delete, move, resize or rename");
+          applied.push(op); break;
+        }
+        case "commit_note":
+          message = str(op.message).slice(0, 140) || message;
+          applied.push(op); break;
+        default:
+          skipped.push({ op: str(op.op), reason: "unknown op" });
+      }
+    } catch (e) {
+      skipped.push({ op: str(op.op), ...(op.layerId != null ? { layerId: str(op.layerId) } : {}), reason: String(e?.message || e) });
+    }
+  }
+  ir = normalize(ir);
+  badges.splice(0, badges.length, ...foldBadges(badges));
+  if (!message) message = badges.filter((b) => b.kind !== "lock").map((b) => b.text).join(", ").slice(0, 140) || "Update";
+  return { ir, applied, skipped, badges, message };
+}
+
+// One badge per layer: an added layer hides its own section edits; edits of one layer list their sections once.
+function foldBadges(list) {
+  const out = [], byLayer = new Map();
+  for (const b of list) {
+    if (!b.layerId) { if (!out.some((x) => x.kind === b.kind && x.text === b.text)) out.push(b); continue; }
+    const prev = byLayer.get(b.layerId);
+    if (!prev) { const copy = { ...b }; byLayer.set(b.layerId, copy); out.push(copy); continue; }
+    if (prev.kind === "add") continue;
+    if (b.kind === "add") { Object.assign(prev, b); continue; }
+    const [name, ...rest] = prev.text.split(" · ");
+    const extra = b.text.split(" · ").slice(1).join(" · ");
+    const parts = rest.join(" · ").split(", ").filter(Boolean);
+    if (extra && !parts.includes(extra)) parts.push(extra);
+    prev.text = parts.length ? `${name} · ${parts.join(", ")}` : name;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- history (commits + branches)
+const memoryStorage = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) }; };
+
+export class VibeHistory {
+  constructor(storage = globalThis.localStorage || memoryStorage(), key = STORAGE_KEY) {
+    this.storage = storage; this.key = key;
+    let saved = null;
+    try { saved = JSON.parse(storage.getItem(key) || "null"); } catch {}
+    this.s = saved && saved.commits && saved.branches ? saved : { seq: 0, commits: {}, branches: { main: { head: null, from: null } }, current: { branch: "main", v: null }, working: createSong(), chat: [] };
+    this.s.working = normalize(this.s.working);
+    if (!Array.isArray(this.s.chat)) this.s.chat = [];
+  }
+
+  save() {
+    try { this.storage.setItem(this.key, JSON.stringify(this.s)); }
+    catch { this.prune(Math.floor(Object.keys(this.s.commits).length / 2)); try { this.storage.setItem(this.key, JSON.stringify(this.s)); } catch {} }
+  }
+
+  get working() { return this.s.working; }
+  set working(ir) { this.s.working = normalize(ir); }
+  get branch() { return this.s.current.branch; }
+  get version() { return this.s.current.v; }
+  get branches() { return Object.keys(this.s.branches); }
+  get chat() { return this.s.chat; }
+  commitOf(v) { return this.s.commits[v] || null; }
+  isHead() { return this.s.current.v === this.s.branches[this.branch]?.head; }
+
+  // Commits reachable from a branch head, oldest first (a fork shows the main commits it grew from).
+  log(branch = this.branch) {
+    const out = [];
+    for (let v = this.s.branches[branch]?.head; v; v = this.s.commits[v]?.parent) { const c = this.s.commits[v]; if (!c) break; out.unshift(c); }
+    return out;
+  }
+
+  // Commit a new version. Committing on top of an older version forks automatically.
+  commit(ir, message, extra = {}) {
+    if (this.s.current.v && !this.isHead()) this.fork({ silent: true });
+    const n = ++this.s.seq;
+    const v = `v${n}`;
+    const c = { v, n, branch: this.branch, parent: this.s.current.v, message: str(message, "Update").slice(0, 140), at: Date.now(), ir: normalize(clone(ir)), renders: [], ...extra };
+    this.s.commits[v] = c;
+    this.s.branches[this.branch].head = v;
+    this.s.current.v = v;
+    this.s.working = normalize(clone(ir));
+    if (Object.keys(this.s.commits).length > MAX_COMMITS) this.prune(Object.keys(this.s.commits).length - MAX_COMMITS);
+    this.save();
+    return c;
+  }
+
+  checkout(branch, v) {
+    if (!this.s.branches[branch]) branch = "main";
+    const target = v && this.s.commits[v] ? v : this.s.branches[branch].head;
+    this.s.current = { branch, v: target || null };
+    if (target) this.s.working = normalize(clone(this.s.commits[target].ir));
+    this.save();
+    return this.s.current;
+  }
+
+  fork({ silent = false } = {}) {
+    let i = 1;
+    while (this.s.branches[`fork-${i}`]) i++;
+    const name = `fork-${i}`;
+    this.s.branches[name] = { head: this.s.current.v, from: this.s.current.v };
+    this.s.current = { branch: name, v: this.s.current.v };
+    if (!silent) this.save();
+    return name;
+  }
+
+  // A separate line of work (e.g. a library track opened in Vibe): empty history, its own label.
+  newBranch(label) {
+    let i = 1;
+    while (this.s.branches[`track-${i}`]) i++;
+    const name = `track-${i}`;
+    this.s.branches[name] = { head: null, from: null, label: str(label).slice(0, 40) };
+    this.s.current = { branch: name, v: null };
+    this.s.working = createSong();
+    this.save();
+    return name;
+  }
+  branchLabel(name) { return this.s.branches[name]?.label || (name === "main" ? "main" : name.replace("fork-", "Fork ")); }
+  hasRender(id) { return Object.values(this.s.commits).some((c) => (c.renders || []).some((r) => r.id === id)); }
+
+  addRender(v, render) {
+    const c = this.s.commits[v]; if (!c) return;
+    c.renders = [render, ...(c.renders || []).filter((r) => r.id !== render.id)].slice(0, 6);
+    this.save();
+  }
+  updateRender(id, fields) {
+    for (const c of Object.values(this.s.commits)) for (const r of c.renders || []) if (r.id === id) Object.assign(r, fields);
+    this.save();
+  }
+
+  pushChat(msg) { this.s.chat.push(msg); if (this.s.chat.length > 80) this.s.chat.splice(0, this.s.chat.length - 80); this.save(); }
+  clearChat() { this.s.chat = []; this.save(); }
+
+  // Drop the oldest commits that no branch head points at.
+  prune(count) {
+    const heads = new Set(Object.values(this.s.branches).map((b) => b.head));
+    const order = Object.values(this.s.commits).sort((a, b) => a.n - b.n);
+    for (const c of order) {
+      if (count <= 0) break;
+      if (heads.has(c.v) || c.v === this.s.current.v) continue;
+      for (const o of Object.values(this.s.commits)) if (o.parent === c.v) o.parent = c.parent;
+      delete this.s.commits[c.v]; count--;
+    }
+  }
+
+  reset() { this.s = { seq: 0, commits: {}, branches: { main: { head: null, from: null } }, current: { branch: "main", v: null }, working: createSong(), chat: [] }; this.save(); }
+}
+
+// ---------------------------------------------------------------- exporters
+const TONICS = { C: 1, D: 1, E: 1, F: 1, G: 1, A: 1, B: 1 };
+export function keyParts(key) {
+  const m = str(key, "C major").trim().match(/^([A-Ga-g])\s*([#b♯♭]?)\s*(.*)$/);
+  if (!m || !TONICS[m[1].toUpperCase()]) return { tonic: "C", acc: "", mode: "major" };
+  const acc = m[2] === "♯" ? "#" : m[2] === "♭" ? "b" : m[2];
+  const word = m[3].trim().toLowerCase();
+  const mode = !word || word.startsWith("maj") || word === "ionian" ? "major" : word === "m" || word.startsWith("min") || word === "aeolian" ? "minor" : word;
+  return { tonic: m[1].toUpperCase(), acc, mode };
+}
+export function keyToAbc(key) {
+  const { tonic, acc, mode } = keyParts(key);
+  const suffix = mode === "major" ? "" : mode === "minor" ? "m" : mode.slice(0, 3);
+  return `${tonic}${acc}${suffix}`;
+}
+export function keyToKeyscale(key) {
+  const { tonic, acc, mode } = keyParts(key);
+  return `${tonic}${acc === "#" ? "♯" : acc === "b" ? "♭" : ""} ${mode === "major" || mode === "minor" ? mode : "minor"}`;
+}
+
+export const activeLayers = (ir) => ir.layers.filter((l) => !l.muted && !isStem(l));
+export const melodicLayers = (ir) => ir.layers.filter((l) => !isDrumLayer(l));
+
+// Multi-voice ABC score from the active melodic layers, in the service's own style.
+export function songIrToAbc(input) {
+  const ir = normalize(input);
+  const bpb = meterBeats(ir.meter);
+  const layers = activeLayers(ir).filter((l) => !isDrumLayer(l) && l.notes.length);
+  const voices = (layers.length ? layers : [{ id: "1", name: "Melody", notes: [] }]).map((l, i) => {
+    const avg = l.notes.length ? l.notes.reduce((a, n) => a + n.pitch, 0) / l.notes.length : 60;
+    const head = `name="${l.name.replace(/"/g, "")}" snm="${l.name.replace(/"/g, "").slice(0, 4)}"${avg < 53 ? " clef=bass" : ""}`;
+    return { id: String(i + 1), head, notes: l.notes.map((n) => ({ pitch: n.pitch, start: n.start / 4, dur: n.dur / 4 })) };
+  });
+  const model = { tempo: ir.bpm, key: keyToAbc(ir.key), meter: ir.meter, bars: Array(totalBars(ir)).fill(bpb / 4), voices, chords: [], chordVoice: 0 };
+  return toABC(model).replace(/^T:$/m, `T:${ir.title.replace(/\n/g, " ")}`);
+}
+
+const layerPhrase = (l) => {
+  if (l.promptPhrase) return l.promptPhrase;
+  if (isDrumLayer(l)) return DRUM_KIT_MAP[l.drumKit]?.prompt || "drums";
+  return INSTRUMENT_MAP[l.instrument]?.prompt || l.instrument;
+};
+
+// Rich English caption for ACE Music: the song's vibe DNA plus every active layer's sound.
+export function songIrToCaption(input) {
+  const ir = normalize(input);
+  const phrases = [];
+  for (const l of activeLayers(ir)) { const p = layerPhrase(l).trim(); if (p && !phrases.some((x) => x.toLowerCase() === p.toLowerCase())) phrases.push(p); }
+  const dna = ir.vibeDna.trim().replace(/[.\s]+$/, "");
+  const parts = [];
+  if (dna) parts.push(dna);
+  if (phrases.length) parts.push(phrases.join(", "));
+  parts.push(`${Math.round(ir.bpm)} BPM, ${keyToKeyscale(ir.key)}`);
+  if (!ir.lyrics.trim()) parts.push("instrumental");
+  return parts.join(", ").replace(/\s*\u2014\s*/g, " - ");
+}
+
+export function songSeconds(input) {
+  const ir = normalize(input);
+  return (totalBeats(ir) * 60) / ir.bpm;
+}
+
+// Short text a later turn can read instead of the full patch.
+export function patchSummary(result) {
+  const parts = result.badges.map((b) => (b.kind === "add" ? `+ ${b.text}` : b.kind === "remove" ? `- ${b.text}` : b.kind === "lock" ? `${b.text} (locked)` : `~ ${b.text}`));
+  return `${result.message}${parts.length ? ` [${parts.join("; ")}]` : ""}`;
+}
+
+// A parsed score (abc.js fromABC: times in whole notes) as Song IR notes in beats: one entry per voice that has
+// notes, in score order. Every voice moves by the same whole number of bars so the first note lands in bar 1 and
+// the voices stay together. With lengthBeats, notes past that length are dropped and the last ones are cut to fit.
+export function scoreToLayerNotes(model, { lengthBeats = null, vel = 96 } = {}) {
+  const bpb = meterBeats(model?.meter || "4/4");
+  const voices = (Array.isArray(model?.voices) ? model.voices : []).map((v, idx) => ({
+    idx, head: String(v?.head || ""), notes: (v?.notes || []).filter((n) => Number.isFinite(n?.pitch) && Number.isFinite(n?.start) && n.dur > 0),
+  })).filter((v) => v.notes.length);
+  if (!voices.length) return [];
+  const first = Math.min(...voices.flatMap((v) => v.notes.map((n) => n.start * 4)));
+  const shift = Math.floor(first / bpb + 1e-9) * bpb;
+  const limit = Number.isFinite(lengthBeats) && lengthBeats > 0 ? lengthBeats : null;
+  return voices.map((v) => {
+    const notes = [];
+    for (const n of v.notes) {
+      const start = +(n.start * 4 - shift).toFixed(4);
+      let dur = +(n.dur * 4).toFixed(4);
+      if (start < 0) continue;
+      if (limit != null) { if (start >= limit - 1e-9) continue; dur = Math.min(dur, +(limit - start).toFixed(4)); }
+      notes.push({ pitch: Math.round(n.pitch), start, dur, vel: Number.isFinite(n.vel) ? n.vel : vel });
+    }
+    notes.sort((a, b) => a.start - b.start || a.pitch - b.pitch);
+    const name = (v.head.match(/name="([^"]+)"/)?.[1] || v.head.match(/snm="([^"]+)"/)?.[1] || "").replace(/\.$/, "").trim();
+    return { idx: v.idx, name, notes };
+  }).filter((v) => v.notes.length);
+}
+
+// The voice with the most notes: the part that carries the music when only one layer is wanted.
+export const richestVoice = (voices) => voices.reduce((a, b) => (b.notes.length > a.notes.length ? b : a), voices[0]);
+
+// Sections for a song with no arrangement yet: one part up to 8 bars, otherwise parts of 8 (the last up to 10).
+export function partSections(bars) {
+  if (bars <= 8) return [{ id: "part-1", name: "Part 1", bars }];
+  const out = [];
+  for (let left = bars, i = 1; left > 0; i++) { const take = left <= 10 ? left : 8; out.push({ id: `part-${i}`, name: `Part ${i}`, bars: take }); left -= take; }
+  return out;
+}

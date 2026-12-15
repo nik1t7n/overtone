@@ -1,0 +1,135 @@
+<svg viewBox="0 0 1120 380" width="1120" height="380" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Overtone iterative music studio architecture">
+  <defs>
+    <linearGradient id="d-canvas" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#080b10"/>
+    </linearGradient>
+    <linearGradient id="d-wave1" x1="0" y1="0" x2="1" y2="0.3">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="d-wave2" x1="0" y1="0" x2="1" y2="0.4">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#1e755e"/>
+    </linearGradient>
+    <linearGradient id="d-wave3" x1="0" y1="0" x2="1" y2="0.6">
+      <stop offset="0%" stop-color="#293845"/>
+      <stop offset="100%" stop-color="#0f1720"/>
+    </linearGradient>
+    <linearGradient id="d-card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#161d26"/>
+      <stop offset="100%" stop-color="#10151c"/>
+    </linearGradient>
+    <linearGradient id="d-hero" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#258a6f"/>
+      <stop offset="55%" stop-color="#1e755e"/>
+      <stop offset="100%" stop-color="#123d33"/>
+    </linearGradient>
+    <filter id="d-glow" x="-15%" y="-20%" width="130%" height="145%">
+      <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#1e755e" flood-opacity="0.38"/>
+    </filter>
+    <clipPath id="d-clip">
+      <rect x="0.5" y="0.5" width="1119" height="379" rx="20"/>
+    </clipPath>
+    <marker id="d-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#3fae8c"/>
+    </marker>
+    <marker id="d-arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#f5a524" opacity="0.85"/>
+    </marker>
+    <style>
+      .t-zone  { font: 600 10.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #6e7f91; letter-spacing: 1.2px; }
+      .t-title { font: 600 14.5px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif; fill: #eef2f6; }
+      .t-sub   { font: 400 11.8px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #95a4b3; }
+      .t-ht    { font: 700 16.5px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif; fill: #ffffff; }
+      .t-hs    { font: 500 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #d1fae5; }
+      .t-pill  { font: 600 10.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #3fae8c; }
+      .t-loop  { font: 500 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; fill: #f5a524; opacity: 0.92; }
+    </style>
+  </defs>
+
+  <g clip-path="url(#d-clip)">
+    <rect width="1120" height="380" fill="url(#d-canvas)"/>
+
+    <!-- Subtle harmonic overtone waves -->
+    <path d="M-20 302 C 210 264, 410 342, 690 294 C 870 264, 990 282, 1140 298 L 1140 390 L -20 390 Z" fill="url(#d-wave1)" opacity="0.05"/>
+    <path d="M-20 326 C 230 290, 440 356, 730 314 C 900 290, 1010 306, 1140 320 L 1140 390 L -20 390 Z" fill="url(#d-wave2)" opacity="0.10"/>
+    <path d="M-20 350 C 260 322, 490 374, 780 340 C 940 322, 1030 334, 1140 346 L 1140 390 L -20 390 Z" fill="url(#d-wave3)" opacity="0.24"/>
+    <path d="M-20 326 C 230 290, 440 356, 730 314 C 900 290, 1010 306, 1140 320" fill="none" stroke="#3fae8c" stroke-opacity="0.14" stroke-width="1.2"/>
+
+    <!-- Audio Engines Group Frame -->
+    <rect x="652" y="34" width="434" height="222" rx="16" fill="#111821" fill-opacity="0.65" stroke="#243546" stroke-width="1" stroke-dasharray="4 4"/>
+    <text x="869" y="54" text-anchor="middle" class="t-zone">LOCAL AUDIO PIPELINE · PROGRESSIVE TIERS</text>
+
+    <!-- Zone Headers -->
+    <text x="148" y="54" text-anchor="middle" class="t-zone">BROWSER STUDIO · ZERO BUILD</text>
+    <text x="454" y="54" text-anchor="middle" class="t-zone">ORCHESTRATOR</text>
+
+    <!-- Forward Flow Arrows -->
+    <!-- Studio -> Server -->
+    <path d="M 262 114 L 336 114" fill="none" stroke="#3fae8c" stroke-width="2" marker-end="url(#d-arrow)"/>
+    <rect x="272" y="103" width="52" height="22" rx="11" fill="#0d1c19" stroke="#3fae8c" stroke-opacity="0.65" stroke-width="1"/>
+    <text x="298" y="118" text-anchor="middle" class="t-pill">IR / SSE</text>
+
+    <!-- Server -> ACE Music Flash -->
+    <path d="M 568 128 C 610 128, 614 108, 666 108" fill="none" stroke="#3fae8c" stroke-width="2" marker-end="url(#d-arrow)"/>
+    <!-- Server -> ACE-Step 1.5 -->
+    <path d="M 568 176 C 610 176, 614 200, 666 200" fill="none" stroke="#3fae8c" stroke-width="2" marker-end="url(#d-arrow)"/>
+    <!-- Flash -> Demucs 6-Stem -->
+    <path d="M 852 108 L 892 108" fill="none" stroke="#3fae8c" stroke-width="2" marker-end="url(#d-arrow)"/>
+    <!-- Demucs -> ACE-Step 1.5 -->
+    <path d="M 984 146 L 984 162" fill="none" stroke="#3fae8c" stroke-width="1.8" marker-end="url(#d-arrow)"/>
+
+    <!-- Closed-Loop AI Producer Feedback -->
+    <path d="M 488 214 L 488 274" fill="none" stroke="#f5a524" stroke-opacity="0.7" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#d-arrow-amber)"/>
+    <path d="M 420 280 L 420 220" fill="none" stroke="#f5a524" stroke-opacity="0.7" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#d-arrow-amber)"/>
+    <path d="M 326 308 L 166 308 Q 148 308 148 290 L 148 248" fill="none" stroke="#f5a524" stroke-opacity="0.7" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#d-arrow-amber)"/>
+    <text x="236" y="300" text-anchor="middle" class="t-loop">Atomic Patches · Live Actions</text>
+
+    <!-- Node 1A: Tracks & Piano Roll -->
+    <rect x="34" y="76" width="228" height="76" rx="14" fill="url(#d-card)" stroke="#293848" stroke-width="1.2"/>
+    <text x="148" y="108" text-anchor="middle" class="t-title">Tracks &amp; Piano Roll</text>
+    <text x="148" y="130" text-anchor="middle" class="t-sub">37 Synths · 9 Drum Kits · Audio</text>
+
+    <!-- Node 1B: Version Tree & Export -->
+    <rect x="34" y="164" width="228" height="76" rx="14" fill="url(#d-card)" stroke="#293848" stroke-width="1.2"/>
+    <text x="148" y="196" text-anchor="middle" class="t-title">Git-Style Versions</text>
+    <text x="148" y="218" text-anchor="middle" class="t-sub">Lock · Fork · WAV / MIDI / ABC</text>
+
+    <!-- Node 2: Hero Overtone Server -->
+    <g filter="url(#d-glow)">
+      <rect x="340" y="96" width="228" height="118" rx="16" fill="url(#d-hero)" stroke="#3fae8c" stroke-opacity="0.8" stroke-width="1.4"/>
+      <line x1="360" y1="97.2" x2="548" y2="97.2" stroke="#a7f3d0" stroke-opacity="0.65" stroke-width="1.4" stroke-linecap="round"/>
+      <text x="454" y="136" text-anchor="middle" class="t-ht">Overtone Server</text>
+      <text x="454" y="160" text-anchor="middle" class="t-hs">Pure Stdlib · Compact Song IR</text>
+      <text x="454" y="180" text-anchor="middle" class="t-hs">Local or Remote Opus Proxy</text>
+    </g>
+
+    <!-- Node 3A: ACE Music Flash -->
+    <rect x="672" y="72" width="180" height="72" rx="14" fill="url(#d-card)" stroke="#293848" stroke-width="1.2"/>
+    <text x="762" y="103" text-anchor="middle" class="t-title">ACE Music Flash</text>
+    <text x="762" y="124" text-anchor="middle" class="t-sub">Melody + Full-Band Pass</text>
+
+    <!-- Node 3B: Demucs 6-Stem -->
+    <rect x="898" y="72" width="172" height="72" rx="14" fill="url(#d-card)" stroke="#293848" stroke-width="1.2"/>
+    <text x="984" y="103" text-anchor="middle" class="t-title">Demucs 6-Stem</text>
+    <text x="984" y="124" text-anchor="middle" class="t-sub">Synced Studio Tracks</text>
+
+    <!-- Node 3C: ACE-Step 1.5 XL Base -->
+    <rect x="672" y="166" width="234" height="72" rx="14" fill="url(#d-card)" stroke="#293848" stroke-width="1.2"/>
+    <text x="789" y="197" text-anchor="middle" class="t-title">ACE-Step 1.5 XL Base</text>
+    <text x="789" y="218" text-anchor="middle" class="t-sub">Lego · Repaint · Lyrics Cover</text>
+
+    <!-- Node 3D: SheetSage2 -->
+    <rect x="920" y="166" width="150" height="72" rx="14" fill="url(#d-card)" stroke="#293848" stroke-width="1.2"/>
+    <text x="995" y="197" text-anchor="middle" class="t-title">SheetSage2</text>
+    <text x="995" y="218" text-anchor="middle" class="t-sub">Hum &amp; Audio -> MIDI</text>
+
+    <!-- Node 4: Multi-Provider AI Producer -->
+    <rect x="326" y="280" width="256" height="58" rx="14" fill="#171b22" stroke="#f5a524" stroke-opacity="0.55" stroke-width="1.2"/>
+    <text x="454" y="305" text-anchor="middle" class="t-title">AI Producer LLM</text>
+    <text x="454" y="324" text-anchor="middle" class="t-sub">Claude · Codex · OpenAI · Gemini · Ollama</text>
+  </g>
+
+  <rect x="0.75" y="0.75" width="1118.5" height="378.5" rx="20" fill="none" stroke="#1e2935" stroke-width="1.5"/>
+</svg>

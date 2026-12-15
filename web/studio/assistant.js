@@ -1,0 +1,378 @@
+// The Assistant: one app-level panel and rail (open with ⌘J), the streaming chat with the Opus producer, the action
+// dispatcher that runs its ```studio-actions on any tab, the song-patch hand-off to Vibe, and the hum recorder.
+import { HumRecorder, HUM_MAX_SECONDS, prepareHum, transcribeHum, scoreToMelody } from "./hum.js";
+import { fromABC } from "./abc.js";
+import { renderMarkdown } from "./markdown.js";
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const btn = (cls, text, onclick) => { const b = el("button", cls, text); b.type = "button"; if (onclick) b.onclick = onclick; return b; };
+const fmt = (s) => { s = Math.max(0, Math.round(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+// The reply shows only prose: action blocks (closed or still streaming) are cut out.
+const prose = (text) => String(text || "").replace(/```(song-patch|studio-actions)[\s\S]*?(```|$)/g, "").replace(/```[a-z-]*\s*$/, "").replace(/\s+$/, "");
+
+const STORE = "studio.assistant.v1";
+const OPEN_KEY = "studio.assistant.open";
+const ICON = {
+  send: '<svg viewBox="0 0 20 20" width="16" height="16"><path d="M10 15.5V4.5M5 9.5l5-5 5 5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  stop: '<svg viewBox="0 0 20 20" width="14" height="14"><rect x="5" y="5" width="10" height="10" rx="1.5" fill="currentColor"/></svg>',
+};
+
+// hooks: context(), song() (the Vibe Song IR), catalog(), applyPatch(patch), actions{name: fn(args) -> label},
+// mountHum(mel, meta), mountScore(model, meta), uploadAudio(file), openInVibe(id), useInCover(id), checkout(v),
+// toast(text), legacyChat() (older Vibe chat to carry over).
+export function createAssistant(hooks) {
+  const app = document.querySelector(".app");
+  const log = $("as-log"), input = $("as-input");
+  let data = load();
+  let streaming = null;
+  let unread = false;
+  let hint = "";   // one quiet line under the greeting, e.g. when no model is configured
+  let hello = "Ask anything about the studio, describe a vibe, or hum a melody.";
+
+  function load() {
+    try { const d = JSON.parse(localStorage.getItem(STORE)); if (d?.messages) return d; } catch {}
+    const legacy = (hooks.legacyChat?.() || []).filter((m) => m.content).map((m) => ({ role: m.role, content: m.content, at: m.at, v: m.v,
+      pills: (m.badges || []).map((b) => ({ ok: true, text: b.text })) }));
+    return { messages: legacy.slice(-40) };
+  }
+  function save() { try { localStorage.setItem(STORE, JSON.stringify({ messages: data.messages.slice(-80) })); } catch {} }
+
+  // ---------- open / closed, the live tile
+  function setOpen(open, { focus = true } = {}) {
+    app.classList.toggle("as-open", open);
+    try { localStorage.setItem(OPEN_KEY, open ? "1" : "0"); } catch {}
+    if (open) { unread = false; tile(); requestAnimationFrame(() => { log.scrollTop = log.scrollHeight; if (focus) input.focus(); }); }
+    hooks.onResize?.();
+  }
+  const isOpen = () => app.classList.contains("as-open");
+  function tile() {
+    const state = streaming || hum.busy ? "working" : unread ? "ready" : "idle";
+    for (const t of document.querySelectorAll(".as-tile")) t.dataset.state = state;
+    $("as-rail-tile").setAttribute("aria-label", state === "ready" ? "Assistant - answer ready" : state === "working" ? "Assistant - working" : "Assistant");
+  }
+
+  // ---------- log
+  function render() {
+    log.replaceChildren();
+    if (!data.messages.length) {
+      const box = el("div", "as-hello", hello);
+      if (hint) box.append(el("span", "as-hint", hint));
+      log.append(box);
+    }
+    for (const m of data.messages) log.append(messageEl(m));
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function messageEl(m) {
+    const wrap = el("div", `as-msg ${m.role === "user" ? "me" : "ai"}`);
+    const text = m.role === "user" ? m.content : prose(m.content);
+    if (text && m.role === "user") wrap.append(el("div", "as-text", text));
+    else if (text) { const t = el("div", "as-text md"); t.append(renderMarkdown(text, { partial: Boolean(m.phase) })); wrap.append(t); }
+    if (m.role !== "user") {
+      if (m.phase === "thinking" && !text) wrap.append(el("div", "as-dots", ""));
+      if (m.pills?.length || m.v) {
+        const row = el("div", "as-pills");
+        for (const p of m.pills || []) row.append(el("span", `as-pill${p.ok ? "" : " fail"}`, `${p.ok ? "✓" : "✕"} ${p.text}`));
+        if (m.v) { const v = btn("as-pill as-ver", m.v, () => hooks.checkout(m.v)); v.title = `Open ${m.v} in Vibe`; row.append(v); }
+        wrap.append(row);
+      }
+      if (m.error) wrap.append(el("div", "as-error", m.error));
+    }
+    return wrap;
+  }
+
+  function apiMessages() {
+    return data.messages.filter((m) => m.content || m.pills?.length).slice(-16).map((m) => ({
+      role: m.role,
+      content: m.role === "user" ? m.content : `${prose(m.content)}${m.pills?.length ? `\n[done: ${m.pills.map((p) => (p.ok ? p.text : `failed - ${p.text}`)).join("; ")}]` : ""}`,
+    }));
+  }
+
+  // ---------- one turn: stream the reply, run its action blocks in order as they arrive
+  async function send(text) {
+    text = String(text || "").trim();
+    if (!text || streaming) return;
+    if (!isOpen()) setOpen(true, { focus: false });
+    input.value = ""; autoSize();
+    data.messages.push({ role: "user", content: text, at: Date.now() });
+    const reply = { role: "assistant", content: "", at: Date.now(), pills: [], phase: "thinking" };
+    data.messages.push(reply);
+    render();
+    const node = log.lastElementChild;
+    const update = () => { node.replaceChildren(...messageEl(reply).childNodes); log.scrollTop = log.scrollHeight; };
+    const ctrl = new AbortController();
+    streaming = ctrl; setSending(true); tile();
+    const t0 = performance.now();
+    let chain = Promise.resolve();
+    const run = (fn) => { chain = chain.then(fn).catch((e) => { reply.pills.push({ ok: false, text: String(e.message || e) }); }).then(update); };
+    try {
+      const r = await fetch("/api/vibe/chat", {
+        method: "POST", headers: { "Content-Type": "application/json" }, signal: ctrl.signal,
+        body: JSON.stringify({ messages: apiMessages(), songIr: hooks.song(), catalog: hooks.catalog(), context: hooks.context() }),
+      });
+      if (!r.ok || !r.body) throw new Error(`Assistant unavailable (HTTP ${r.status})`);
+      await readSse(r.body, (event, payload) => {
+        if (event === "delta") {
+          if (!reply.content) reply.ttft = Math.round(performance.now() - t0);
+          reply.content += payload.text; reply.phase = "writing"; update();
+        } else if (event === "actions") {
+          const list = Array.isArray(payload) ? payload : payload?.actions || [];
+          run(() => runActions(list, reply, update));
+        } else if (event === "patch") {
+          run(() => {
+            const res = hooks.applyPatch(payload);
+            for (const b of res.badges || []) reply.pills.push({ ok: true, text: `${b.kind === "add" ? "Added " : b.kind === "remove" ? "Removed " : ""}${b.text}` });
+            for (const s of res.skipped || []) reply.pills.push({ ok: false, text: String(s) });
+            if (res.v) reply.v = res.v;
+          });
+        } else if (event === "error") {
+          reply.error = payload.message; update();
+        } else if (event === "done") {
+          reply.seconds = payload.seconds;
+        }
+      });
+      await chain;
+    } catch (e) {
+      reply.error = e.name === "AbortError" ? "Stopped" : String(e.message || e);
+    } finally {
+      reply.phase = null;
+      reply.total = Math.round(performance.now() - t0);
+      if (!reply.content && !reply.error && !reply.pills.length) reply.error = "No reply";
+      save();
+      streaming = null; setSending(false);
+      if (!isOpen()) unread = true;
+      tile(); update();
+    }
+  }
+
+  async function runActions(list, reply, update) {
+    for (const a of list) {
+      const fn = hooks.actions[a?.action];
+      if (!fn) { reply.pills.push({ ok: false, text: `Unknown action ${a?.action}` }); update(); continue; }
+      try { const label = await fn(a); if (label) reply.pills.push({ ok: true, text: label }); }
+      catch (e) { reply.pills.push({ ok: false, text: String(e.message || e) }); }
+      update();
+    }
+  }
+
+  async function readSse(stream, on) {
+    const reader = stream.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const block = buf.slice(0, i); buf = buf.slice(i + 2);
+        let event = "message", body = "";
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event:")) event = line.slice(6).trim();
+          else if (line.startsWith("data:")) body += line.slice(5).trim();
+        }
+        try { on(event, body ? JSON.parse(body) : {}); } catch (e) { console.warn("assistant event", e); }
+      }
+    }
+  }
+
+  function setSending(on) {
+    const b = $("as-send");
+    b.classList.toggle("stop", on);
+    b.setAttribute("aria-label", on ? "Stop" : "Send");
+    b.innerHTML = on ? ICON.stop : ICON.send;
+    $("vb-mic").disabled = on || Boolean(hum.busy) || Boolean(hum.rec);
+  }
+  function autoSize() { input.style.height = "auto"; input.style.height = `${Math.min(160, input.scrollHeight + 2)}px`; }
+
+  function newChat() {
+    streaming?.abort();
+    data = { messages: [] }; save(); render();
+    input.focus();
+  }
+
+  // A message from elsewhere in the app (a Lego or Repaint result, a hum), shown as the assistant's.
+  function note(m) {
+    data.messages.push({ role: "assistant", at: Date.now(), content: m.content || "", v: m.v, pills: (m.badges || []).map((b) => ({ ok: true, text: b.text })) });
+    save(); render();
+    if (!isOpen()) { unread = true; tile(); }
+  }
+
+  // ---------- hum to melody: mic or audio file -> WAV -> SheetSage2 -> a locked melody layer in Vibe
+  const recBar = $("vb-rec");
+  const hum = { rec: null, timer: null, busy: null };
+
+  function progress(text) {
+    const wrap = el("span", "vb-progress busy");
+    const bar = el("i"); bar.append(el("b"));
+    wrap.append(el("span", "", text), bar);
+    return wrap;
+  }
+
+  function recView(kind, d = {}) {
+    recBar.replaceChildren();
+    recBar.hidden = kind === "idle";
+    $("vb-mic").disabled = kind !== "idle" || Boolean(streaming);
+    if (kind === "recording") {
+      const time = el("span", "vb-rec-time", "0:00");
+      recBar.append(el("span", "vb-rec-dot"), time, el("span", "vb-rec-cap", `/ ${fmt(HUM_MAX_SECONDS)}`), el("span", "grow"),
+        btn("btn ghost", "Upload file", () => { cancelRecording(); pickFile(); }),
+        btn("btn", "Cancel", cancelRecording),
+        btn("btn primary", "Stop", stopRecording));
+      return time;
+    }
+    if (kind === "busy") recBar.append(progress(d.text));
+    if (kind === "asking") recBar.append(el("span", "vb-rec-text", "Allow the microphone to start"), el("span", "grow"),
+      btn("btn ghost", "Upload file", () => { cancelRecording(); pickFile(); }), btn("btn", "Cancel", cancelRecording));
+    if (kind === "error") {
+      recBar.append(el("span", "vb-rec-text", d.text), el("span", "grow"));
+      if (d.upload) recBar.append(btn("btn primary", "Upload audio file", () => { recView("idle"); pickFile(); }));
+      recBar.append(btn("btn ghost", "Close", () => recView("idle")));
+    }
+    return null;
+  }
+
+  async function startRecording() {
+    if (hum.rec || hum.busy || streaming) return;
+    if (!isOpen()) setOpen(true, { focus: false });
+    const rec = new HumRecorder();
+    hum.rec = rec;
+    const asking = setTimeout(() => { if (hum.rec === rec && !rec.rec) recView("asking"); }, 300);
+    try { await rec.start(); } catch (e) { clearTimeout(asking); if (hum.rec === rec) { hum.rec = null; recView("error", { text: e.message, upload: true }); } return; }
+    clearTimeout(asking);
+    if (hum.rec !== rec) { rec.cancel(); return; } // cancelled while the browser was asking
+    const time = recView("recording");
+    hum.timer = setInterval(() => {
+      time.textContent = fmt(Math.floor(rec.seconds));
+      if (rec.seconds >= HUM_MAX_SECONDS) stopRecording();
+    }, 200);
+  }
+  function cancelRecording() { clearInterval(hum.timer); hum.rec?.cancel(); hum.rec = null; recView("idle"); }
+  async function stopRecording() {
+    const rec = hum.rec; if (!rec) return;
+    clearInterval(hum.timer); hum.rec = null;
+    const blob = await rec.stop();
+    if (blob?.size) processHum(blob, "Hummed melody");
+    else recView("error", { text: "Nothing was recorded", upload: true });
+  }
+
+  const fileInput = $("vb-file");
+  function pickFile() { fileInput.click(); }
+  fileInput.onchange = () => { const f = fileInput.files[0]; fileInput.value = ""; if (f) processHum(f, f.name.replace(/\.[^.]+$/, "") || "Audio sketch"); };
+
+  async function processHum(blob, title) {
+    if (hum.busy) return;
+    hum.busy = title; tile();
+    const stage = (text) => recView("busy", { text });
+    try {
+      stage("Preparing audio...");
+      const { wav, seconds, clipped } = await prepareHum(blob);
+      const stamp = new Date().toTimeString().slice(0, 5);
+      const name = `${title} ${new Date().toISOString().slice(0, 10)} ${stamp.replace(":", "-")}.wav`;
+      const res = await transcribeHum(wav, name, (s) => stage(s === "upload" ? `Uploading ${fmt(seconds)} of audio...` : "Listening & transcribing melody..."));
+      const mel = scoreToMelody(res.abc);
+      const got = hooks.mountHum(mel, { title, seconds, clipped, sessionId: res.sessionId });
+      const keyName = got.key.replace(/^(\w)([#b]?)/, (m, t, a) => t + (a === "#" ? "♯" : a === "b" ? "♭" : ""));
+      data.messages.push({ role: "user", content: `Hummed a melody (${fmt(seconds)})`, at: Date.now() });
+      data.messages.push({
+        role: "assistant", at: Date.now(), v: got.v, pills: [{ ok: true, text: "Added Hummed Melody · Grand Piano" }],
+        content: `Got your hummed melody in ${keyName} at ${got.bpm} BPM and locked it as Layer 1 (${got.notes} notes, ${got.bars} ${got.bars === 1 ? "bar" : "bars"}${clipped ? `, first ${HUM_MAX_SECONDS} s` : ""}). Tell me what beat, bass or instruments to build around it.`,
+      });
+      save(); render();
+      recView("idle");
+      input.focus();
+    } catch (e) {
+      const msg = String(e.message || e);
+      recView("error", { text: /^No |empty/.test(msg) ? msg : `Transcription failed: ${msg}`, upload: true });
+    } finally { hum.busy = null; tile(); setSending(Boolean(streaming)); }
+  }
+
+  // ---------- a dropped audio file: the person picks what it becomes
+  function chooseDrop(file) {
+    if (hum.busy || hum.rec) return;
+    if (!isOpen()) setOpen(true, { focus: false });
+    recBar.replaceChildren(); recBar.hidden = false;
+    const name = el("span", "vb-rec-text vb-drop-name", file.name); name.title = file.name;
+    const top = el("div", "vb-drop-row"), acts = el("div", "vb-drop-row vb-drop-acts");
+    top.append(name, btn("btn ghost", "Cancel", () => recView("idle")));
+    acts.append(btn("btn", "Extract Notes", () => fileNotes(file)), btn("btn", "Split 6 Stems", () => fileTo("stems", file)), btn("btn", "Use in Cover", () => fileTo("cover", file)));
+    recBar.append(top, acts);
+    $("vb-mic").disabled = true;
+  }
+
+  const baseName = (file) => file.name.replace(/\.[^.]+$/, "") || "Audio";
+  async function busyRun(label, fn) {
+    if (hum.busy) return;
+    hum.busy = label; tile();
+    try { await fn((text) => recView("busy", { text })); recView("idle"); }
+    catch (e) { recView("error", { text: String(e.message || e) }); }
+    finally { hum.busy = null; tile(); setSending(Boolean(streaming)); }
+  }
+  const post = (user, reply, pills) => {
+    data.messages.push({ role: "user", content: user, at: Date.now() }, { role: "assistant", content: reply, at: Date.now(), pills });
+    save(); render();
+  };
+
+  // Any length of audio -> SheetSage2 score -> note layers in Vibe (joining the project when it has layers).
+  function fileNotes(file) {
+    return busyRun(file.name, async (stage) => {
+      stage("Preparing audio...");
+      const prep = await prepareHum(file, { maxSeconds: 900, quietMessage: "No sound found in this file" });
+      const res = await transcribeHum(prep.wav, `${baseName(file)}.wav`, (s) => stage(s === "upload" ? `Uploading ${fmt(prep.seconds)} of audio...` : "Transcribing notes..."));
+      const append = hooks.song().layers.length > 0;
+      const got = hooks.mountScore(fromABC(res.abc), { title: baseName(file), append });
+      post(`Extract notes from ${file.name}`, `${got.notes} notes from ${file.name} are now editable ${got.layers === 1 ? "layer" : "layers"} in Vibe.`, [{ ok: true, text: `Added ${got.title} notes` }]);
+    });
+  }
+
+  function fileTo(kind, file) {
+    return busyRun(file.name, async (stage) => {
+      stage(`Uploading ${file.name}...`);
+      const up = await hooks.uploadAudio(file);
+      if (kind === "stems") {
+        hooks.openInVibe(up.id);
+        post(`Split ${file.name} into stems`, `Uploaded ${file.name} and started the 6-stem split in Vibe.`, [{ ok: true, text: "Uploaded" }, { ok: true, text: "Splitting stems" }]);
+      } else {
+        hooks.useInCover(up.id);
+        post(`Make a cover of ${file.name}`, `Uploaded ${file.name}. Describe the new style in the Cover window and press Generate Cover.`, [{ ok: true, text: "Uploaded" }]);
+      }
+    });
+  }
+
+  // ---------- wiring
+  $("vb-mic").onclick = startRecording;
+  const panel = $("as-panel");
+  panel.addEventListener("dragover", (e) => { if ([...e.dataTransfer.items].some((i) => i.kind === "file")) { e.preventDefault(); panel.classList.add("drop"); } });
+  panel.addEventListener("dragleave", (e) => { if (!panel.contains(e.relatedTarget)) panel.classList.remove("drop"); });
+  panel.addEventListener("drop", (e) => {
+    panel.classList.remove("drop");
+    const f = [...e.dataTransfer.files].find((x) => x.type.startsWith("audio/") || /\.(wav|mp3|flac|m4a|ogg|webm|aac)$/i.test(x.name));
+    if (!f) return;
+    e.preventDefault();
+    chooseDrop(f);
+  });
+  input.addEventListener("input", autoSize);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(input.value); } });
+  $("as-send").onclick = () => (streaming ? streaming.abort() : send(input.value));
+  $("as-new").onclick = newChat;
+  $("as-rail-new").onclick = () => { setOpen(true); newChat(); };
+  $("as-close").onclick = () => setOpen(false);
+  $("as-rail-tile").onclick = () => setOpen(!isOpen());
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "j") { e.preventDefault(); setOpen(!isOpen()); }
+    else if (e.key === "Escape" && hum.rec) cancelRecording();
+  });
+
+  const stored = localStorage.getItem(OPEN_KEY);
+  setOpen(stored == null ? true : stored === "1", { focus: false });
+  setSending(false); render(); tile();
+
+  function setHint(text, greeting = null) {
+    const next = String(text || "");
+    if (next === hint && (!greeting || greeting === hello)) return;
+    hint = next; if (greeting) hello = greeting;
+    if (!data.messages.length) render();
+  }
+
+  return { send, note, setOpen, isOpen, setHint, startHum: startRecording, humFile: processHum, chooseFile: chooseDrop, newChat, get messages() { return data.messages; } };
+}
