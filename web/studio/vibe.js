@@ -16,6 +16,7 @@ import {
 } from "./song_ir.js";
 import { KEY_NAMES } from "./presets.js";
 import { STARTERS, buildStarter } from "./starters.js";
+import { encodeHarmonicOrbVideo, VIDEO_RATIOS } from "./video.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -31,6 +32,7 @@ const ICON = {
   notes: '<svg viewBox="0 0 20 20" width="14" height="14"><path d="M8 14.5V4.8l8-1.6v9.4" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="6" cy="14.6" r="2" fill="currentColor"/><circle cx="14" cy="12.6" r="2" fill="currentColor"/></svg>',
   more: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="3.5" cy="8" r="1.3" fill="currentColor"/><circle cx="8" cy="8" r="1.3" fill="currentColor"/><circle cx="12.5" cy="8" r="1.3" fill="currentColor"/></svg>',
   chev: '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4.2 6.2 8 10l3.8-3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  chevR: '<svg class="vb-exp-arrow" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6.2 4.2 10 8l-3.8 3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
 
 const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -768,7 +770,7 @@ export function createVibe(hooks) {
     title.size = Math.max(4, title.value.length + 1);
     $("vv-meta").textContent = `${ir.bpm} BPM · ${keyLabel(ir.key)}`;
     $("vv-stage").hidden = empty;
-    $("vv-tiles").hidden = empty;
+    $("vv-strip").hidden = empty;
     $("vv-empty").hidden = !empty;
     if (empty) renderStarterCards($("vv-empty"));
     else { renderWave(); renderTiles(); }
@@ -1011,46 +1013,159 @@ export function createVibe(hooks) {
     svg.addEventListener("pointercancel", end);
   }
 
-  // Tiles: dot, full name, lock. Click mutes, the lock locks, a double click opens the layer in Studio.
+  // Mix helpers for 1-click Solo, Mute and DAW shortcuts.
+  function toggleSoloLayer(id, { additive = false } = {}) {
+    leaveAb();
+    const next = structuredClone(ir);
+    const target = next.layers.find((x) => x.id === id);
+    if (!target) return;
+    const soloed = next.layers.filter((x) => x.solo);
+    if (additive) {
+      target.solo = !target.solo;
+      if (target.solo) target.muted = false;
+    } else if (target.solo && soloed.length === 1) {
+      target.solo = false;
+    } else {
+      for (const x of next.layers) x.solo = x.id === id;
+      target.muted = false;
+    }
+    setWorking(next);
+  }
+  function clearSolo() {
+    if (!ir.layers.some((x) => x.solo)) return false;
+    leaveAb();
+    const next = structuredClone(ir);
+    for (const x of next.layers) x.solo = false;
+    setWorking(next);
+    return true;
+  }
+  function resetMix() {
+    if (!ir.layers.some((x) => x.solo || x.muted)) return false;
+    leaveAb();
+    const next = structuredClone(ir);
+    for (const x of next.layers) { x.solo = false; x.muted = false; }
+    setWorking(next);
+    return true;
+  }
+  function unlockAll() {
+    if (!ir.layers.some((x) => x.locked)) return false;
+    leaveAb();
+    const next = structuredClone(ir);
+    for (const x of next.layers) x.locked = false;
+    setWorking(next);
+    return true;
+  }
+
+  // Tiles: compact, hover-revealed S (solo) + subtle lock. Click mutes, Opt+Click solos, double-click edits in Studio.
   const tileEls = new Map();
   function renderTiles() {
     const host = $("vv-tiles");
+    const many = ir.layers.length > 10;
+    host.classList.toggle("is-many", many);
     const seen = new Set();
+    let soloCount = 0, mutedCount = 0, lockedCount = 0;
     ir.layers.forEach((l, i) => {
+      if (l.solo) soloCount++;
+      if (l.muted) mutedCount++;
+      if (l.locked) lockedCount++;
       seen.add(l.id);
       let t = tileEls.get(l.id);
       if (!t) {
         t = el("div", "tile"); t.tabIndex = 0; t.setAttribute("role", "button");
+        const main = el("span", "tile-main");
+        const nameEl = el("span", "tile-name");
+        main.append(el("span", "tile-dot"), nameEl);
+        const acts = el("span", "tile-acts");
+        const soloBtn = btn("tile-solo", "S");
         const lock = btn("tile-lock", "");
-        t.append(el("span", "tile-dot"), el("span", "tile-name"), lock);
+        acts.append(soloBtn, lock);
+        t.append(main, acts);
         const id = l.id;
+        soloBtn.onclick = (e) => { e.stopPropagation(); toggleSoloLayer(id, { additive: e.shiftKey }); };
         lock.onclick = (e) => { e.stopPropagation(); editLayer(id, (y) => { y.locked = !y.locked; }); };
-        t.onclick = (e) => { if (e.detail > 1) return; editLayer(id, (y) => { y.muted = !y.muted; }); };
-        t.ondblclick = () => {
+        t.onclick = (e) => {
+          if (e.altKey) { toggleSoloLayer(id, { additive: e.shiftKey }); return; }
+          if (e.detail > 1) return;
+          editLayer(id, (y) => { y.muted = !y.muted; });
+        };
+        t.ondblclick = (e) => {
+          if (e.altKey) return;
           editLayer(id, (y) => { y.muted = !y.muted; });
           const x = ir.layers.find((y) => y.id === id); if (!x) return;
           if (!isStem(x) && !isDrums(x)) hooks.openLayerInRoll(structuredClone(x), structuredClone(ir)); else hooks.showStudio?.();
         };
-        t.onkeydown = (e) => { if (e.target === t && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); editLayer(id, (y) => { y.muted = !y.muted; }); } };
+        t.onkeydown = (e) => {
+          if (e.target !== t) return;
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); editLayer(id, (y) => { y.muted = !y.muted; }); }
+          else if (e.code === "KeyS") { e.preventDefault(); toggleSoloLayer(id, { additive: e.shiftKey }); }
+        };
         tileEls.set(l.id, t);
       }
       t.style.setProperty("--c", `var(${LAYER_VARS[i % LAYER_VARS.length]})`);
-      t.querySelector(".tile-name").textContent = l.name;
+      const mainEl = t.querySelector(".tile-main");
+      const nameEl = t.querySelector(".tile-name");
+      nameEl.textContent = l.name;
       t.setAttribute("aria-label", l.name);
       t.classList.toggle("muted", !engine.audible(l));
-      t.classList.toggle("locked", l.locked);
+      t.classList.toggle("solo", Boolean(l.solo));
+      t.classList.toggle("locked", Boolean(l.locked));
       t.setAttribute("aria-pressed", String(!l.muted));
-      t.title = isStem(l) ? l.name : layerLabel(l) || l.name;
+      const instText = isStem(l) ? l.name : layerLabel(l) || l.name;
+      const numHint = i < 9 ? ` · ${i + 1}` : "";
+      const bodyHint = `${instText}${numHint} · Click mute · 2× edit`;
+      const soloHint = l.solo ? "Exit solo · Shift+click multi" : "Solo only this · ⌥Click";
+      const lockHint = l.locked ? "Unlock for Producer" : "Lock from Producer";
+      const soloBtn = t.querySelector(".tile-solo");
       const lock = t.querySelector(".tile-lock");
+      // Avoid clipping CSS tooltips inside a scrollable 11+ track box: use native title there, calm data-tip otherwise.
+      if (many) {
+        delete mainEl.dataset.tip; delete mainEl.dataset.tipPos; mainEl.title = bodyHint;
+        delete soloBtn.dataset.tip; delete soloBtn.dataset.tipPos; soloBtn.title = soloHint;
+        delete lock.dataset.tip; delete lock.dataset.tipPos; lock.title = lockHint;
+      } else {
+        mainEl.title = ""; mainEl.dataset.tip = bodyHint; mainEl.dataset.tipPos = "top";
+        soloBtn.title = ""; soloBtn.dataset.tip = soloHint; soloBtn.dataset.tipPos = "top";
+        lock.title = ""; lock.dataset.tip = lockHint; lock.dataset.tipPos = "top";
+      }
+      soloBtn.setAttribute("aria-label", l.solo ? `Unsolo ${l.name}` : `Solo ${l.name}`);
+      soloBtn.setAttribute("aria-pressed", String(Boolean(l.solo)));
       lock.innerHTML = l.locked ? ICON.lockOn : ICON.lockOff;
       lock.setAttribute("aria-label", l.locked ? `Unlock ${l.name}` : `Lock ${l.name}`);
-      lock.setAttribute("aria-pressed", String(l.locked));
+      lock.setAttribute("aria-pressed", String(Boolean(l.locked)));
       host.append(t);
     });
     for (const [id, t] of tileEls) if (!seen.has(id)) { t.remove(); tileEls.delete(id); }
     let add = host.querySelector(".tile-add");
     if (!add) { add = btn("tile-add", "+ Add", () => hooks.focusProducer?.("Add ")); }
+    if (many) { delete add.dataset.tip; delete add.dataset.tipPos; add.title = "Ask Producer to add an instrument"; }
+    else { add.title = ""; add.dataset.tip = "Ask Producer to add an instrument"; add.dataset.tipPos = "top"; }
     host.append(add);
+
+    // Quiet contextual quick-bar above tiles: only shown when solo/mute/locks need 1-click reset or track count is high.
+    const meta = $("vv-strip-meta");
+    if (!meta) return;
+    const showMeta = soloCount > 0 || mutedCount > 0 || lockedCount >= 2 || ir.layers.length >= 7;
+    meta.hidden = !showMeta;
+    if (!showMeta) return;
+    meta.replaceChildren();
+    const parts = [`${ir.layers.length} ${ir.layers.length === 1 ? "layer" : "layers"}`];
+    if (soloCount > 0) parts.unshift(`${soloCount} solo`);
+    else if (mutedCount > 0) parts.unshift(`${mutedCount} muted`);
+    meta.append(el("span", "vv-strip-count", parts.join(" · ")), el("span", "grow"));
+    if (soloCount > 0) {
+      const b = btn("vv-strip-act is-solo", "Show all", () => clearSolo());
+      b.dataset.tip = "Clear solo  S"; b.dataset.tipPos = "top";
+      meta.append(b);
+    } else if (mutedCount > 0) {
+      const b = btn("vv-strip-act", "Unmute all", () => resetMix());
+      b.dataset.tip = "Unmute all layers  M"; b.dataset.tipPos = "top";
+      meta.append(b);
+    }
+    if (lockedCount >= 2) {
+      const b = btn("vv-strip-act", "Unlock all", () => unlockAll());
+      b.dataset.tip = "Unlock every layer for Producer"; b.dataset.tipPos = "top";
+      meta.append(b);
+    }
   }
 
   // ---------- starters: four complete songs that load and play at once, or a blank song
@@ -1818,139 +1933,21 @@ export function createVibe(hooks) {
     return finalBuf;
   }
 
-  // Render a crisp 1280x720 dark Overtone studio card with the song's real Energy Wave for MP4 video export.
-  async function renderShareCardPng() {
-    const W = 1280, H = 720;
-    const c = document.createElement("canvas");
-    c.width = W; c.height = H;
-    const x = c.getContext("2d");
-    // Background obsidian gradient
-    const bg = x.createLinearGradient(0, 0, 0, H);
-    bg.addColorStop(0, "#10151b"); bg.addColorStop(1, "#090c10");
-    x.fillStyle = bg; x.fillRect(0, 0, W, H);
-    // Subtle emerald glow behind wave
-    const glow = x.createRadialGradient(W * 0.52, H * 0.56, 40, W * 0.52, H * 0.56, 540);
-    glow.addColorStop(0, "rgba(63, 174, 140, 0.14)"); glow.addColorStop(1, "rgba(0, 0, 0, 0)");
-    x.fillStyle = glow; x.fillRect(0, 0, W, H);
-
-    // Header: logo + wordmark
+  // Persisted MP4 Harmonic Orb video export settings (theme defaults to "auto" = matches current UI theme).
+  const MP4_PREFS_KEY = "studio.mp4.v1";
+  function loadMp4Prefs() {
     try {
-      const logo = new Image();
-      logo.src = "/studio/logo.svg";
-      await new Promise((res) => { logo.onload = res; logo.onerror = res; setTimeout(res, 400); });
-      if (logo.naturalWidth) x.drawImage(logo, 76, 56, 38, 38);
-    } catch {}
-    x.fillStyle = "#eef2f5"; x.font = "700 24px Onest, -apple-system, system-ui, sans-serif";
-    x.fillText("Overtone", 126, 83);
-    x.fillStyle = "#66727e"; x.font = "500 17px Onest, -apple-system, system-ui, sans-serif";
-    x.textAlign = "right"; x.fillText("vibe produced locally", W - 76, 82); x.textAlign = "left";
-
-    // Song title + meta
-    x.fillStyle = "#ffffff"; x.font = "700 46px 'Plus Jakarta Sans', Onest, -apple-system, sans-serif";
-    x.fillText(String(ir.title || "Untitled Vibe").slice(0, 38), 76, 178);
-    x.fillStyle = "#98a4b0"; x.font = "500 20px Onest, -apple-system, system-ui, sans-serif";
-    const meta = `${ir.bpm} BPM  ·  ${keyLabel(ir.key)}  ·  ${fmt(songSeconds(ir))}`;
-    x.fillText(meta, 76, 214);
-
-    // Energy Wave stage card
-    const sx = 76, sy = 252, sw = W - 152, sh = 320;
-    x.fillStyle = "#12171e"; x.strokeStyle = "#222b35"; x.lineWidth = 1.5;
-    roundRect(x, sx, sy, sw, sh, 20); x.fill(); x.stroke();
-
-    const spans = sectionSpans(ir), total = timelineBeats(ir) || 1;
-    const layers = ir.layers.filter((l) => !l.muted);
-    const PALETTE = ["#3FAE8C", "#E38B3E", "#5B92DB", "#E46875", "#9C82E3", "#94A3B8"];
-    const bins = 96;
-    const energyAt = (u) => {
-      const b = u * total;
-      const s = spans.find((sp) => b >= sp.start && b < sp.end) || spans[spans.length - 1];
-      return (s?.energy ?? 70) / 100;
-    };
-    const cy = sy + sh * 0.52;
-    const heights = layers.map((l, li) => {
-      const arr = new Float32Array(bins);
-      const seed = (li + 1) * 1.73;
-      for (let i = 0; i < bins; i++) {
-        const u = i / (bins - 1);
-        const e = 0.25 + 0.75 * energyAt(u);
-        const ripple = 0.65 + 0.35 * Math.sin(u * 22 + seed) * Math.cos(u * 9 - seed * 0.7);
-        arr[i] = e * ripple;
-      }
-      return arr;
-    });
-    const stacks = Array.from({ length: bins }, (_, i) => heights.reduce((a, h) => a + h[i], 0) || 1);
-    const maxAmp = sh * 0.34;
-    const prevTop = new Float32Array(bins);
-    for (let i = 0; i < bins; i++) prevTop[i] = cy - maxAmp * (0.35 + 0.65 * energyAt(i / (bins - 1)));
-    layers.forEach((_, li) => {
-      const nextTop = new Float32Array(bins);
-      for (let i = 0; i < bins; i++) {
-        const totalBand = 2 * maxAmp * (0.35 + 0.65 * energyAt(i / (bins - 1)));
-        nextTop[i] = prevTop[i] + (heights[li][i] / stacks[i]) * totalBand;
-      }
-      x.beginPath();
-      for (let i = 0; i < bins; i++) {
-        const px = sx + 20 + (i / (bins - 1)) * (sw - 40);
-        if (i === 0) x.moveTo(px, prevTop[i]); else x.lineTo(px, prevTop[i]);
-      }
-      for (let i = bins - 1; i >= 0; i--) {
-        const px = sx + 20 + (i / (bins - 1)) * (sw - 40);
-        x.lineTo(px, nextTop[i]);
-      }
-      x.closePath();
-      x.fillStyle = PALETTE[li % PALETTE.length];
-      x.globalAlpha = 0.78; x.fill(); x.globalAlpha = 1;
-      prevTop.set(nextTop);
-    });
-
-    // Energy Curve overlay + section footer labels
-    const pts = spans.map((sp) => ({
-      px: sx + 20 + (((sp.start + sp.end) * 0.5) / total) * (sw - 40),
-      py: sy + sh - 54 - ((sp.energy ?? 70) / 100) * (sh - 96),
-      sp,
-    }));
-    if (pts.length) {
-      x.beginPath();
-      x.moveTo(sx + 20, pts[0].py);
-      for (let i = 0; i < pts.length; i++) {
-        if (i === 0) x.lineTo(pts[i].px, pts[i].py);
-        else {
-          const mx = (pts[i - 1].px + pts[i].px) * 0.5;
-          x.bezierCurveTo(mx, pts[i - 1].py, mx, pts[i].py, pts[i].px, pts[i].py);
-        }
-      }
-      x.lineTo(sx + sw - 20, pts[pts.length - 1].py);
-      x.strokeStyle = "#3FAE8C"; x.lineWidth = 3; x.stroke();
-      for (const p of pts) {
-        x.beginPath(); x.arc(p.px, p.py, 7, 0, Math.PI * 2);
-        x.fillStyle = "#12171e"; x.fill(); x.strokeStyle = "#3FAE8C"; x.lineWidth = 2.5; x.stroke();
-        x.fillStyle = "#98a4b0"; x.font = "500 15px Onest, system-ui, sans-serif";
-        x.textAlign = "center"; x.fillText(p.sp.name, p.px, sy + sh - 18);
-      }
-      x.textAlign = "left";
-    }
-
-    // Active layer pills at bottom
-    let px = 76;
-    const py = 626;
-    x.font = "600 16px Onest, system-ui, sans-serif";
-    for (let i = 0; i < Math.min(layers.length, 6); i++) {
-      const name = layers[i].name;
-      const tw = x.measureText(name).width + 44;
-      if (px + tw > W - 76) break;
-      x.fillStyle = "#151b23"; x.strokeStyle = "#26303c"; x.lineWidth = 1.2;
-      roundRect(x, px, py - 24, tw, 38, 10); x.fill(); x.stroke();
-      x.beginPath(); x.arc(px + 18, py - 5, 5, 0, Math.PI * 2);
-      x.fillStyle = PALETTE[i % PALETTE.length]; x.fill();
-      x.fillStyle = "#eef2f5"; x.fillText(name, px + 32, py);
-      px += tw + 12;
-    }
-
-    const blob = await new Promise((res) => c.toBlob(res, "image/png"));
-    return blob ? new Uint8Array(await blob.arrayBuffer()) : new Uint8Array(0);
+      const p = JSON.parse(localStorage.getItem(MP4_PREFS_KEY) || "{}");
+      return {
+        ratio: VIDEO_RATIOS[p.ratio] ? p.ratio : "16:9",
+        theme: ["auto", "dark", "light"].includes(p.theme) ? p.theme : "auto",
+      };
+    } catch { return { ratio: "16:9", theme: "auto" }; }
   }
+  function saveMp4Prefs(p) { try { localStorage.setItem(MP4_PREFS_KEY, JSON.stringify(p)); } catch {} }
+  const resolveMp4Dark = (theme) => theme === "dark" ? true : theme === "light" ? false : document.documentElement.dataset.theme === "dark";
 
-  async function exportAudio(format = "wav") {
+  async function exportAudio(format = "wav", opts = {}) {
     if (exporting) return;
     exporting = true; exportLabel = "Exporting..."; renderActions();
     const setStatus = (txt) => {
@@ -1970,22 +1967,38 @@ export function createVibe(hooks) {
       let blob = wav;
       let ext = "wav";
       if (format !== "wav") {
-        setStatus(`Encoding ${format.toUpperCase()}...`);
         let body = wav;
         let headers = { "Content-Type": "audio/wav" };
+        let url = `/api/export/transcode?format=${encodeURIComponent(format)}`;
         if (format === "mp4") {
-          const png = await renderShareCardPng();
+          const prefs = { ...loadMp4Prefs(), ...opts };
+          const dark = resolveMp4Dark(prefs.theme);
+          setStatus("Video 0%");
+          const vid = await encodeHarmonicOrbVideo(buf, {
+            title: String(ir.title || "Untitled Vibe").slice(0, 42),
+            subtitle: `${ir.bpm} BPM · ${keyLabel(ir.key)}`,
+            ratio: prefs.ratio,
+            dark,
+            fps: 30,
+            onProgress: (p) => setStatus(`Video ${Math.round(p * 100)}%`),
+          });
+          setStatus("Muxing MP4...");
           const wavBytes = new Uint8Array(await wav.arrayBuffer());
-          const packed = new Uint8Array(4 + png.length + wavBytes.length);
-          new DataView(packed.buffer).setUint32(0, png.length, false);
-          packed.set(png, 4);
-          packed.set(wavBytes, 4 + png.length);
+          const packed = new Uint8Array(4 + vid.bytes.length + wavBytes.length);
+          new DataView(packed.buffer).setUint32(0, vid.bytes.length, false);
+          packed.set(vid.bytes, 4);
+          packed.set(wavBytes, 4 + vid.bytes.length);
           body = packed;
-          headers = { "Content-Type": "application/x-overtone-video" };
+          if (vid.kind === "h264") {
+            headers = { "Content-Type": "application/x-overtone-h264" };
+            url = `/api/export/transcode?format=mp4&fps=${encodeURIComponent(vid.fps || 30)}`;
+          } else {
+            headers = { "Content-Type": "application/x-overtone-video" };
+          }
+        } else {
+          setStatus(`Encoding ${format.toUpperCase()}...`);
         }
-        const r = await fetch(`/api/export/transcode?format=${encodeURIComponent(format)}`, {
-          method: "POST", headers, body,
-        });
+        const r = await fetch(url, { method: "POST", headers, body });
         if (!r.ok) {
           let err = `HTTP ${r.status}`;
           try { const j = await r.json(); if (j.error) err = j.error; } catch {}
@@ -2020,22 +2033,107 @@ export function createVibe(hooks) {
   function openExportMenu(anchor) {
     menu.replaceChildren();
     menu.classList.add("vb-exp-menu");
+    const scroll = el("div", "vb-exp-scroll");
     const hasFfmpeg = caps.export?.ffmpeg !== false && (caps.export?.formats?.includes("mp3") ?? true);
-    const group = (title) => menu.append(el("div", "vb-exp-head", title));
-    const item = (title, sub, tag, fn, enabled = true) => {
+    const mp4Prefs = loadMp4Prefs();
+    let sub = null, mp4Btn = null, hideTimer = 0;
+
+    const closeSub = () => {
+      clearTimeout(hideTimer);
+      if (sub) sub.hidden = true;
+      if (mp4Btn) mp4Btn.classList.remove("is-sub-open");
+    };
+    const scheduleCloseSub = () => {
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(closeSub, 140);
+    };
+    const openSub = () => {
+      if (!sub || !mp4Btn || mp4Btn.disabled) return;
+      clearTimeout(hideTimer);
+      const mr = menu.getBoundingClientRect();
+      const flipLeft = mr.right + 236 > innerWidth && mr.left > 240;
+      sub.classList.toggle("flip-left", flipLeft);
+      const top = Math.max(0, mp4Btn.offsetTop - scroll.scrollTop - 6);
+      sub.style.top = `${top}px`;
+      sub.hidden = false;
+      mp4Btn.classList.add("is-sub-open");
+    };
+
+    const group = (title) => scroll.append(el("div", "vb-exp-head", title));
+    const item = (title, subText, tag, fn, enabled = true, { hasSub = false } = {}) => {
       const b = btn("vb-exp-item", "", () => { menu.hidePopover(); try { fn(); } catch (e) { hooks.toast(String(e.message || e)); } });
       b.disabled = !enabled;
       const left = el("span", "vb-exp-l");
       left.append(el("b", "", title));
-      if (sub) left.append(el("small", "", sub));
-      b.append(left, el("span", "vb-exp-tag", tag));
-      menu.append(b);
+      const small = subText ? el("small", "", subText) : null;
+      if (small) left.append(small);
+      const right = el("span", "vb-exp-r");
+      right.append(el("span", "vb-exp-tag", tag));
+      const chevSlot = el("span", "vb-exp-chev");
+      if (hasSub) chevSlot.innerHTML = ICON.chevR;
+      right.append(chevSlot);
+      b.append(left, right);
+      if (hasSub) {
+        b.addEventListener("pointerenter", openSub);
+        b.addEventListener("focus", openSub);
+        b.addEventListener("pointerleave", scheduleCloseSub);
+      } else {
+        b.addEventListener("pointerenter", scheduleCloseSub);
+      }
+      scroll.append(b);
+      return { btn: b, small };
     };
+
+    const mp4SubText = () => `Harmonic Orb · ${mp4Prefs.ratio} · ${titleCase(mp4Prefs.theme)}`;
     const audioOk = canWav();
     group("Audio");
     if (hasFfmpeg) {
       item("MP3 Audio", "320 kbps · share anywhere", "MP3", () => exportAudio("mp3"), audioOk);
-      item("MP4 Video", "HD Energy Wave card · X & Telegram", "MP4", () => exportAudio("mp4"), audioOk);
+      const mp4Row = item("MP4 Video", mp4SubText(), "MP4", () => exportAudio("mp4", mp4Prefs), audioOk, { hasSub: true });
+      mp4Btn = mp4Row.btn;
+
+      // 2nd-depth MP4 flyout submenu: Ratio (16:9 / 1:1 / 9:16), Theme (Auto / Dark / Light), Export CTA.
+      sub = el("div", "vb-exp-sub");
+      sub.hidden = true;
+      sub.addEventListener("pointerenter", () => clearTimeout(hideTimer));
+      sub.addEventListener("pointerleave", scheduleCloseSub);
+
+      const makeSeg = (label, opts, current, onPick) => {
+        const g = el("div", "vb-sub-group");
+        g.append(el("span", "vb-sub-lbl", label));
+        const seg = el("div", "vb-sub-seg");
+        for (const [val, text, hint] of opts) {
+          const sb = btn("", text, (ev) => {
+            ev.stopPropagation();
+            onPick(val);
+            for (const x of seg.children) x.setAttribute("aria-pressed", String(x === sb));
+            if (mp4Row.small) mp4Row.small.textContent = mp4SubText();
+          });
+          sb.setAttribute("aria-pressed", String(val === current));
+          if (hint) { sb.dataset.tip = hint; sb.dataset.tipPos = "top"; }
+          seg.append(sb);
+        }
+        g.append(seg);
+        return g;
+      };
+
+      sub.append(
+        makeSeg("Format", [
+          ["16:9", "16:9", "1280×720 · X & YouTube"],
+          ["1:1", "1:1", "720×720 · Feed"],
+          ["9:16", "9:16", "720×1280 · Reels & Shorts"],
+        ], mp4Prefs.ratio, (v) => { mp4Prefs.ratio = v; saveMp4Prefs(mp4Prefs); }),
+        makeSeg("Theme", [
+          ["auto", "Auto", "Follows current app theme"],
+          ["dark", "Dark", "Deep obsidian studio"],
+          ["light", "Light", "Warm editorial paper"],
+        ], mp4Prefs.theme, (v) => { mp4Prefs.theme = v; saveMp4Prefs(mp4Prefs); }),
+        btn("btn primary vb-sub-go", "Export MP4", (ev) => {
+          ev.stopPropagation();
+          menu.hidePopover();
+          exportAudio("mp4", mp4Prefs);
+        }),
+      );
     }
     item("Master WAV", "48 kHz 16-bit lossless", "WAV", () => exportAudio("wav"), audioOk);
     if (hasFfmpeg) {
@@ -2047,8 +2145,16 @@ export function createVibe(hooks) {
       item("Multitrack MIDI", "FL Studio, Logic, Ableton", "MID", exportMidi, true);
       item("Sheet Score", "ABC notation", "ABC", exportAbc, ir.layers.some((l) => !isStem(l) && !isDrums(l) && l.notes.length));
     }
+    menu.append(scroll);
+    if (sub) menu.append(sub);
     menu.showPopover();
-    const onToggle = () => { if (!menu.matches(":popover-open")) { menu.classList.remove("vb-exp-menu"); menu.removeEventListener("toggle", onToggle); } };
+    const onToggle = () => {
+      if (!menu.matches(":popover-open")) {
+        clearTimeout(hideTimer);
+        menu.classList.remove("vb-exp-menu");
+        menu.removeEventListener("toggle", onToggle);
+      }
+    };
     menu.addEventListener("toggle", onToggle);
     const r = anchor.getBoundingClientRect();
     menu.style.left = `${Math.max(12, Math.min(r.right - menu.offsetWidth, innerWidth - menu.offsetWidth - 12))}px`;
@@ -2149,6 +2255,7 @@ export function createVibe(hooks) {
       const e = btn("btn vb-export", "", (ev) => openExportMenu(ev.currentTarget)); e.id = "vb-export"; e.disabled = exporting;
       e.append(document.createTextNode(exporting ? (exportLabel || "Exporting...") : "Export")); e.insertAdjacentHTML("beforeend", ICON.chev);
       e.setAttribute("aria-haspopup", "menu");
+      e.dataset.tip = "Export audio, video or MIDI"; e.dataset.tipPos = "center";
       host.append(e);
     }
   }
@@ -2615,6 +2722,11 @@ export function createVibe(hooks) {
       return setWorking(ir, { commit: `Edit ${name} in Piano Roll` });
     },
     toggle() { engine.toggle(); renderTransport(); },
+    rewind() { if (!ir.layers.length) return false; engine.seek(0); drawPlayhead(0); return true; },
+    toggleLayerMute(index) { const l = ir.layers[index]; if (!l) return false; editLayer(l.id, (y) => { y.muted = !y.muted; }); return true; },
+    soloLayer(index, opts) { const l = ir.layers[index]; if (!l) return false; toggleSoloLayer(l.id, opts); return true; },
+    clearSolo,
+    resetMix,
     redraw() { drawClips(); if (ir.layers.length) renderWave(); drawPlayhead(engine.pos); },
     // A/B: flip between this version and the one before it (side "before" | "head"); false when there is none.
     toggleAb: (side) => toggleAb(side),

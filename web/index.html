@@ -24,8 +24,8 @@
     </div>
     <div class="top-transport">
       <div class="transport-bar" role="group" aria-label="Playback">
-        <button class="t-rew" id="vb-rew" type="button" aria-label="Back to start" data-tip="Start" hidden><svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M5.5 5v10M14.5 5.2v9.6L7.5 10l7-4.8Z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/></svg></button>
-        <button class="btn transport" id="vb-play" type="button" data-tip="Play / Stop (Space)"><svg class="i-play" viewBox="0 0 20 20" width="13" height="13"><path d="M6.2 4.4v11.2L15.4 10 6.2 4.4Z" fill="currentColor"/></svg><svg class="i-stop" viewBox="0 0 20 20" width="12" height="12"><rect x="5" y="5" width="10" height="10" rx="1.8" fill="currentColor"/></svg><span>Play</span></button>
+        <button class="t-rew" id="vb-rew" type="button" aria-label="Back to start" data-tip="Back to start  0" data-tip-pos="center" hidden><svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M5.5 5v10M14.5 5.2v9.6L7.5 10l7-4.8Z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/></svg></button>
+        <button class="btn transport" id="vb-play" type="button" data-tip="Play / Stop  Space" data-tip-pos="center"><svg class="i-play" viewBox="0 0 20 20" width="13" height="13"><path d="M6.2 4.4v11.2L15.4 10 6.2 4.4Z" fill="currentColor"/></svg><svg class="i-stop" viewBox="0 0 20 20" width="12" height="12"><rect x="5" y="5" width="10" height="10" rx="1.8" fill="currentColor"/></svg><span>Play</span></button>
         <span class="t-time" id="vb-time" hidden>0:00</span>
       </div>
       <div class="view-tabs studio-only" role="group" aria-label="Studio view">
@@ -42,8 +42,8 @@
       <div class="vb-render-status" id="vb-render-status"></div>
       <div class="vb-studio" id="vb-studio"></div>
       <div class="seg seg-inline mode-seg" id="mode-seg" role="group" aria-label="Interface mode">
-        <button type="button" data-mode="vibe" aria-pressed="true">Vibe</button>
-        <button type="button" data-mode="studio" aria-pressed="false">Studio</button>
+        <button type="button" data-mode="vibe" aria-pressed="true" data-tip="Clean Vibe view" data-tip-pos="center">Vibe</button>
+        <button type="button" data-mode="studio" aria-pressed="false" data-tip="Multitrack Studio & Piano Roll" data-tip-pos="center">Studio</button>
       </div>
       <span class="top-sep" aria-hidden="true"></span>
       <button class="icon-btn" id="vb-ver" type="button" aria-label="Song settings and versions" aria-haspopup="menu" data-tip="Song settings">
@@ -75,15 +75,18 @@
       <div class="vv-inner">
         <header class="vv-head">
           <input class="vv-title" id="vv-title" type="text" maxlength="60" spellcheck="false" aria-label="Song title">
-          <button class="vv-meta" id="vv-meta" type="button" aria-label="Tempo and key"></button>
+          <button class="vv-meta" id="vv-meta" type="button" aria-label="Tempo and key" data-tip="Tempo, key & versions" data-tip-pos="center"></button>
           <span class="grow"></span>
-          <button class="btn vv-starters" id="vv-starters" type="button" aria-haspopup="menu">+ Starter</button>
+          <button class="btn vv-starters" id="vv-starters" type="button" aria-haspopup="menu" data-tip="Switch starter or blank song">+ Starter</button>
         </header>
         <div class="vv-stage" id="vv-stage">
           <svg class="vv-wave" id="vv-wave" role="img" aria-label="Energy wave"></svg>
           <div class="vv-secs" id="vv-secs"></div>
         </div>
-        <div class="vv-tiles" id="vv-tiles"></div>
+        <div class="vv-strip" id="vv-strip">
+          <div class="vv-strip-meta" id="vv-strip-meta" hidden></div>
+          <div class="vv-tiles" id="vv-tiles"></div>
+        </div>
         <div class="vv-empty" id="vv-empty" hidden></div>
       </div>
     </section>
@@ -117,10 +120,10 @@
       </div>
     </section>
     <footer class="dsp-strip" id="dsp-strip" aria-label="Master bus">
-      <label class="dsp-k"><span>Warmth</span><input type="range" min="0" max="100" step="1" data-bus="warmth" aria-label="Warmth"></label>
-      <label class="dsp-k"><span>Space</span><input type="range" min="0" max="100" step="1" data-bus="space" aria-label="Space"></label>
-      <label class="dsp-k"><span>Glue</span><input type="range" min="0" max="100" step="1" data-bus="glue" aria-label="Glue"></label>
-      <label class="dsp-k"><span>Sidechain</span><input type="range" min="0" max="100" step="1" data-bus="sidechain" aria-label="Sidechain"></label>
+      <label class="dsp-k" data-tip="Analog warmth & tape saturation"><span aria-hidden="true">Warmth</span><input type="range" min="0" max="100" step="1" data-bus="warmth" aria-label="Warmth"></label>
+      <label class="dsp-k" data-tip="Hall reverb space"><span aria-hidden="true">Space</span><input type="range" min="0" max="100" step="1" data-bus="space" aria-label="Space"></label>
+      <label class="dsp-k" data-tip="Master bus glue compression"><span aria-hidden="true">Glue</span><input type="range" min="0" max="100" step="1" data-bus="glue" aria-label="Glue"></label>
+      <label class="dsp-k" data-tip="Duck bass & pads on kick"><span aria-hidden="true">Sidechain</span><input type="range" min="0" max="100" step="1" data-bus="sidechain" aria-label="Sidechain"></label>
       <span class="grow"></span>
       <span class="sf-dot" id="sf-dot" tabindex="0" role="status" data-state="synth" data-tip="Synth"></span>
     </footer>

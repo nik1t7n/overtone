@@ -461,6 +461,17 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault(); vibe.toggleAb(); return;
   }
   if (state.rollOpen && roll && !document.querySelector(":popover-open")) { if (roll.key(e)) return; }
+  // DAW mix & transport shortcuts (work in any keyboard layout via e.code when not typing or in Piano Roll).
+  if (!state.rollOpen && !e.metaKey && !e.ctrlKey && !e.repeat && !document.querySelector("dialog[open], :popover-open")) {
+    if (e.code === "Digit0" || e.key === "Home") { if (vibe.rewind()) { e.preventDefault(); return; } }
+    if (/^Digit[1-9]$/.test(e.code)) {
+      const idx = Number(e.code.slice(5)) - 1;
+      const ok = e.altKey ? vibe.soloLayer(idx, { additive: e.shiftKey }) : vibe.toggleLayerMute(idx);
+      if (ok) { e.preventDefault(); return; }
+    }
+    if (e.code === "KeyS" && !e.altKey && !e.shiftKey && vibe.clearSolo()) { e.preventDefault(); return; }
+    if (e.code === "KeyM" && !e.altKey && !e.shiftKey && vibe.resetMix()) { e.preventDefault(); return; }
+  }
   if (e.code !== "Space" || e.repeat || e.target.closest?.("button, a")) return;
   e.preventDefault();
   vibe.toggle();

@@ -356,8 +356,19 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         ctype = (self.headers.get("Content-Type") or "").lower()
         cover_png = None
+        h264_bytes = None
         wav_bytes = body
-        if ctype.startswith("application/x-overtone-video"):
+        if ctype.startswith("application/x-overtone-h264"):
+            if len(body) < 8:
+                self._send_json(400, {"error": "malformed h264 payload"})
+                return
+            v_len = struct.unpack(">I", body[:4])[0]
+            if v_len <= 0 or v_len > len(body) - 48:
+                self._send_json(400, {"error": "malformed h264 header"})
+                return
+            h264_bytes = body[4:4 + v_len]
+            wav_bytes = body[4 + v_len:]
+        elif ctype.startswith("application/x-overtone-video"):
             if len(body) < 8:
                 self._send_json(400, {"error": "malformed video payload"})
                 return
@@ -379,6 +390,21 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
                 cmd = [ffmpeg, "-y", "-i", in_wav, "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", out_path]
             elif fmt == "flac":
                 cmd = [ffmpeg, "-y", "-i", in_wav, "-c:a", "flac", "-compression_level", "5", out_path]
+            elif h264_bytes is not None:
+                try:
+                    fps = max(12, min(60, int((qs.get("fps") or ["30"])[0])))
+                except ValueError:
+                    fps = 30
+                in_h264 = os.path.join(tmp, "in.h264")
+                with open(in_h264, "wb") as fh:
+                    fh.write(h264_bytes)
+                cmd = [
+                    ffmpeg, "-y", "-r", str(fps), "-f", "h264", "-i", in_h264, "-i", in_wav,
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-bsf:v", f"setts=dts=N/{fps}/TB:pts=N/{fps}/TB",
+                    "-c:a", "aac", "-b:a", "256k",
+                    "-shortest", "-movflags", "+faststart", out_path,
+                ]
             else:
                 if cover_png:
                     cover_path = os.path.join(tmp, "cover.png")
