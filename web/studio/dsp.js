@@ -45,13 +45,13 @@ const tapeCurve = () => (sharedTape ||= makeTapeCurve());
 const tubeCurve = () => (sharedTube ||= makeTubeCurve());
 const safetyCurve = () => (sharedSafety ||= makeSafetyCurve());
 
-// Authentic speaker cabinet & acoustic body formant profiles for guitars (eliminates harsh raw GM MIDI fizz).
+// Authentic speaker cabinet & acoustic body formant profiles for guitars (warm studio tone, zero nasal honk).
 export const GUITAR_RIGS = {
-  postpunk: { hp: 105, lp: 4600, peaks: [[230, 0.85, 2.6], [440, 1.0, -2.0], [1650, 0.9, 3.0]], comp: true, tube: true, baseDrive: 0.18 },
-  clean:    { hp: 95,  lp: 5100, peaks: [[210, 0.85, 2.2], [1850, 0.9, 2.4]], comp: true, tube: true, baseDrive: 0.12 },
-  overdrive:{ hp: 115, lp: 3750, peaks: [[260, 0.9, 1.5], [1150, 0.85, 3.4], [2400, 1.0, 2.4]], comp: true, tube: true, baseDrive: 0.48 },
-  metal:    { hp: 120, lp: 4100, peaks: [[130, 0.8, 2.5], [680, 0.9, -4.5], [2700, 1.1, 3.2]], comp: false, tube: true, baseDrive: 0.72 },
-  acoustic: { hp: 85,  lp: 7200, peaks: [[190, 1.0, 2.8], [3200, 0.9, 1.8]], comp: false, tube: false, baseDrive: 0.05 },
+  postpunk: { hp: 90,  lp: 4900, peaks: [[240, 0.85, 2.6], [1100, 0.9, 1.0], [2600, 1.3, -1.8]], comp: true, tube: true, baseDrive: 0.12 },
+  clean:    { hp: 85,  lp: 6400, peaks: [[250, 0.85, 2.0], [2500, 1.2, -1.2]], comp: true, tube: true, baseDrive: 0.08 },
+  overdrive:{ hp: 100, lp: 3800, peaks: [[220, 0.9, 2.8], [950, 1.0, 2.5], [3200, 1.4, -2.5]], comp: true, tube: true, baseDrive: 0.55 },
+  metal:    { hp: 115, lp: 4200, peaks: [[180, 1.1, 3.0], [720, 1.3, -3.5], [2400, 1.1, 2.0]], comp: true, tube: true, baseDrive: 0.82 },
+  acoustic: { hp: 80,  lp: 8500, peaks: [[200, 1.0, 2.0], [3200, 1.1, 0.8]], comp: false, tube: false, baseDrive: 0.02 },
 };
 
 // Small-signal gain of a curve at 0, so a drive stage can be made level-neutral.
@@ -231,15 +231,17 @@ export class MasterBus {
     }
 
     const dry = ctx.createGain();
-    // True dual-voice stereo BBD chorus (Roland JC-120 / Boss CE-2 shimmer: opposite-phase L/R modulation).
-    const chDelayL = ctx.createDelay(0.05); chDelayL.delayTime.value = 0.011;
-    const chDelayR = ctx.createDelay(0.05); chDelayR.delayTime.value = 0.016;
+    // True dual-voice analog BBD stereo chorus (Roland JC-120 / Boss CE-2 shimmer: warm 3.4 kHz BBD lowpass
+    // removes harsh comb-filter ringing while slow L/R modulation opens liquid stereo width).
+    const chLp = ctx.createBiquadFilter(); chLp.type = "lowpass"; chLp.frequency.value = 3400; chLp.Q.value = 0.6;
+    const chDelayL = ctx.createDelay(0.05); chDelayL.delayTime.value = 0.014;
+    const chDelayR = ctx.createDelay(0.05); chDelayR.delayTime.value = 0.020;
     const chGainL = ctx.createGain(); chGainL.gain.value = 0;
     const chGainR = ctx.createGain(); chGainR.gain.value = 0;
-    const lfoL = ctx.createOscillator(); lfoL.type = "sine"; lfoL.frequency.value = 0.54;
-    const lfoR = ctx.createOscillator(); lfoR.type = "sine"; lfoR.frequency.value = 0.67;
-    const lfoDepthL = ctx.createGain(); lfoDepthL.gain.value = 0.0028;
-    const lfoDepthR = ctx.createGain(); lfoDepthR.gain.value = 0.0032;
+    const lfoL = ctx.createOscillator(); lfoL.type = "sine"; lfoL.frequency.value = 0.38;
+    const lfoR = ctx.createOscillator(); lfoR.type = "sine"; lfoR.frequency.value = 0.49;
+    const lfoDepthL = ctx.createGain(); lfoDepthL.gain.value = 0.0018;
+    const lfoDepthR = ctx.createGain(); lfoDepthR.gain.value = 0.0022;
     lfoL.connect(lfoDepthL).connect(chDelayL.delayTime);
     lfoR.connect(lfoDepthR).connect(chDelayR.delayTime);
 
@@ -261,11 +263,12 @@ export class MasterBus {
     const send = ctx.createGain(); send.gain.value = 0;
 
     chain.connect(dry).connect(sum);
+    chain.connect(chLp);
     if (hasPan) {
-      const pL = ctx.createStereoPanner(); pL.pan.value = -0.78;
-      const pR = ctx.createStereoPanner(); pR.pan.value = 0.78;
-      chain.connect(chDelayL).connect(chGainL).connect(pL).connect(sum);
-      chain.connect(chDelayR).connect(chGainR).connect(pR).connect(sum);
+      const pL = ctx.createStereoPanner(); pL.pan.value = -0.82;
+      const pR = ctx.createStereoPanner(); pR.pan.value = 0.82;
+      chLp.connect(chDelayL).connect(chGainL).connect(pL).connect(sum);
+      chLp.connect(chDelayR).connect(chGainR).connect(pR).connect(sum);
       const ePL = ctx.createStereoPanner(); ePL.pan.value = -0.55;
       const ePR = ctx.createStereoPanner(); ePR.pan.value = 0.55;
       chain.connect(echoDelayL).connect(echoTone);
@@ -274,8 +277,8 @@ export class MasterBus {
       echoDelayR.connect(echoFb).connect(echoDelayL);
       nodes.push(pL, pR, ePL, ePR);
     } else {
-      chain.connect(chDelayL).connect(chGainL).connect(sum);
-      chain.connect(chDelayR).connect(chGainR).connect(sum);
+      chLp.connect(chDelayL).connect(chGainL).connect(sum);
+      chLp.connect(chDelayR).connect(chGainR).connect(sum);
       chain.connect(echoDelayL).connect(echoTone);
       echoTone.connect(echoWetL).connect(sum);
       echoTone.connect(echoDelayR).connect(echoWetR).connect(sum);
@@ -286,7 +289,7 @@ export class MasterBus {
     if (this.reverbIn) mix.connect(send).connect(this.reverbIn);
     lfoL.start(ctx.currentTime);
     lfoR.start(ctx.currentTime);
-    nodes.push(dry, chDelayL, chDelayR, chGainL, chGainR, lfoL, lfoR, lfoDepthL, lfoDepthR, echoDelayL, echoDelayR, echoTone, echoFb, echoWetL, echoWetR, sum, send);
+    nodes.push(dry, chLp, chDelayL, chDelayR, chGainL, chGainR, lfoL, lfoR, lfoDepthL, lfoDepthR, echoDelayL, echoDelayR, echoTone, echoFb, echoWetL, echoWetR, sum, send);
     if (panner) nodes.push(panner);
 
     const baseLp = spec ? spec.lp : 16000;
@@ -297,9 +300,9 @@ export class MasterBus {
       const k = spec?.tube ? (0.35 + 3.4 * drv) : (0.25 + 2.75 * drv);
       ramp(pre.gain, k, t);
       ramp(post.gain, 1 / Math.max(0.3, k * slope * (spec?.tube ? 0.78 : 1)), t);
-      ramp(chGainL.gain, 0.52 * c.chorus, t);
-      ramp(chGainR.gain, 0.48 * c.chorus, t);
-      ramp(dry.gain, 1 - 0.22 * c.chorus, t);
+      ramp(chGainL.gain, 0.34 * c.chorus, t);
+      ramp(chGainR.gain, 0.32 * c.chorus, t);
+      ramp(dry.gain, 1 - 0.12 * c.chorus, t);
       ramp(echoWetL.gain, 0.42 * c.delay, t);
       ramp(echoWetR.gain, 0.30 * c.delay, t);
       ramp(echoFb.gain, c.delay > 0.01 ? (0.18 + 0.32 * c.delay) : 0, t);

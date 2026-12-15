@@ -2092,7 +2092,8 @@ export function createVibe(hooks) {
       const off = new OfflineAudioContext(2, Math.ceil(lenSec * SR), SR);
       const snd = new SoundEngine();
       Object.assign(snd.settings, sound.settings);
-      snd.samples = sound.samples; snd.loading = Promise.resolve(sound.samples);
+      snd.samples = sound.samples; snd.guitarClean = sound.guitarClean; snd.guitarJazz = sound.guitarJazz; snd.guitarNylon = sound.guitarNylon;
+      snd.loading = Promise.resolve(sound.samples);
       snd.soundfont = sound.soundfont;
       snd.ctx = off;
       const sum = off.createGain(); sum.gain.value = 1; sum.connect(off.destination);

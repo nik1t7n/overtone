@@ -9,54 +9,50 @@
 import { MasterBus, BUS_DEFAULTS, makeSafetyCurve, normalizeBus, normalizeFx } from "./dsp.js";
 import { SoundFontBank, GM_PROGRAMS, SF2_INSTRUMENTS } from "./soundfont.js";
 
-// Authentic guitar rigs, natural string ring ("let ring") and singing finger vibrato shared across live playback,
-// Piano Roll preview, Studio multitrack, offline export and the Layer Tone & FX popover.
+// Authentic guitar rigs, natural string ring ("let ring") and CC0 studio Fender multi-samples shared across live
+// playback, Piano Roll preview, Studio multitrack, offline export and the Layer Tone & FX popover.
 export const GUITAR_PROFILES = {
   postpunk_guitar: {
-    rig: "postpunk", minRelease: 0.95, releaseScale: 2.1,
-    vibrato: { rate: 5.0, depth: 9, delay: 0.22, rise: 0.36 },
-    defaults: { drive: 0.16, chorus: 0.78, delay: 0.40, reverb: 0.42, tone: 0.52, sustain: 0.82 },
+    rig: "postpunk", bank: "clean", minRelease: 1.05, releaseScale: 2.1, vibrato: null,
+    defaults: { drive: 0.14, chorus: 0.65, delay: 0.36, reverb: 0.38, tone: 0.56, sustain: 0.80 },
   },
   eguitar: {
-    rig: "clean", minRelease: 0.85, releaseScale: 1.9,
-    vibrato: { rate: 5.1, depth: 8, delay: 0.24, rise: 0.35 },
-    defaults: { drive: 0.12, chorus: 0.58, delay: 0.30, reverb: 0.34, tone: 0.56, sustain: 0.74 },
+    rig: "clean", bank: "clean", minRelease: 0.95, releaseScale: 1.9, vibrato: null,
+    defaults: { drive: 0.10, chorus: 0.46, delay: 0.26, reverb: 0.32, tone: 0.58, sustain: 0.74 },
   },
   jazz_guitar: {
-    rig: "clean", minRelease: 0.92, releaseScale: 2.0,
-    vibrato: { rate: 4.8, depth: 7, delay: 0.25, rise: 0.38 },
-    defaults: { drive: 0.16, chorus: 0.26, delay: 0.24, reverb: 0.32, tone: 0.42, sustain: 0.82 },
+    rig: "clean", bank: "jazz", minRelease: 1.05, releaseScale: 2.0, vibrato: null,
+    defaults: { drive: 0.12, chorus: 0.22, delay: 0.22, reverb: 0.30, tone: 0.48, sustain: 0.80 },
   },
   steel_guitar: {
-    rig: "acoustic", minRelease: 0.95, releaseScale: 1.9, vibrato: null,
-    defaults: { drive: 0.04, chorus: 0.10, delay: 0.08, reverb: 0.28, tone: 0.54, sustain: 0.78 },
+    rig: "acoustic", bank: null, minRelease: 0.95, releaseScale: 1.9, vibrato: null,
+    defaults: { drive: 0.02, chorus: 0.08, delay: 0.06, reverb: 0.26, tone: 0.54, sustain: 0.76 },
   },
   pluck: {
-    rig: "acoustic", minRelease: 0.90, releaseScale: 1.7, vibrato: null,
-    defaults: { drive: 0.02, chorus: 0.06, delay: 0.05, reverb: 0.26, tone: 0.48, sustain: 0.75 },
+    rig: "acoustic", bank: "nylon", minRelease: 1.05, releaseScale: 1.9, vibrato: null,
+    defaults: { drive: 0.0, chorus: 0.05, delay: 0.04, reverb: 0.24, tone: 0.50, sustain: 0.78 },
   },
   rock_guitar: {
-    rig: "overdrive", minRelease: 0.68, releaseScale: 1.8,
-    vibrato: { rate: 5.4, depth: 12, delay: 0.20, rise: 0.32 },
-    defaults: { drive: 0.46, chorus: 0.18, delay: 0.28, reverb: 0.32, tone: 0.54, sustain: 0.78 },
+    rig: "overdrive", bank: "clean", minRelease: 0.82, releaseScale: 1.8,
+    vibrato: { rate: 4.5, depth: 5, delay: 0.45, rise: 0.42 },
+    defaults: { drive: 0.54, chorus: 0.16, delay: 0.28, reverb: 0.32, tone: 0.54, sustain: 0.78 },
   },
   metal_guitar: {
-    rig: "metal", minRelease: 0.22, releaseScale: 1.1, vibrato: null,
-    defaults: { drive: 0.72, chorus: 0.12, delay: 0.10, reverb: 0.18, tone: 0.58, sustain: 0.42 },
+    rig: "metal", bank: "clean", minRelease: 0.26, releaseScale: 1.1, vibrato: null,
+    defaults: { drive: 0.78, chorus: 0.10, delay: 0.08, reverb: 0.18, tone: 0.58, sustain: 0.42 },
   },
   synth_guitar: {
-    rig: "overdrive", minRelease: 0.50, releaseScale: 1.5,
-    vibrato: { rate: 5.3, depth: 9, delay: 0.22, rise: 0.32 },
-    defaults: { drive: 0.50, chorus: 0.22, delay: 0.24, reverb: 0.28, tone: 0.60, sustain: 0.68 },
+    rig: "overdrive", bank: null, minRelease: 0.50, releaseScale: 1.5, vibrato: null,
+    defaults: { drive: 0.50, chorus: 0.20, delay: 0.22, reverb: 0.28, tone: 0.60, sustain: 0.68 },
   },
 };
 
 export const GUITAR_PRESETS = [
-  { id: "kino", label: "Kino Chorus", fx: { drive: 0.18, chorus: 0.82, delay: 0.42, reverb: 0.45, tone: 0.52, sustain: 0.86 } },
-  { id: "singing", label: "Singing Lead", fx: { drive: 0.48, chorus: 0.22, delay: 0.34, reverb: 0.36, tone: 0.54, sustain: 0.85 } },
-  { id: "warm", label: "Warm Clean", fx: { drive: 0.12, chorus: 0.28, delay: 0.22, reverb: 0.30, tone: 0.42, sustain: 0.78 } },
-  { id: "shoegaze", label: "Shoegaze", fx: { drive: 0.32, chorus: 0.90, delay: 0.62, reverb: 0.72, tone: 0.48, sustain: 0.92 } },
-  { id: "tight", label: "Dry Tight", fx: { drive: 0.58, chorus: 0.05, delay: 0.04, reverb: 0.12, tone: 0.62, sustain: 0.32 } },
+  { id: "kino", label: "Kino Chorus", fx: { drive: 0.14, chorus: 0.65, delay: 0.36, reverb: 0.38, tone: 0.56, sustain: 0.80 } },
+  { id: "singing", label: "Singing Lead", fx: { drive: 0.54, chorus: 0.20, delay: 0.32, reverb: 0.36, tone: 0.54, sustain: 0.84 } },
+  { id: "warm", label: "Warm Clean", fx: { drive: 0.10, chorus: 0.22, delay: 0.20, reverb: 0.28, tone: 0.46, sustain: 0.76 } },
+  { id: "shoegaze", label: "Shoegaze", fx: { drive: 0.30, chorus: 0.85, delay: 0.58, reverb: 0.68, tone: 0.50, sustain: 0.90 } },
+  { id: "tight", label: "Dry Tight", fx: { drive: 0.58, chorus: 0.04, delay: 0.04, reverb: 0.12, tone: 0.62, sustain: 0.32 } },
 ];
 
 export function effectiveLayerFx(instrumentId, rawFx = {}) {
@@ -75,6 +71,11 @@ export function effectiveLayerFx(instrumentId, rawFx = {}) {
 
 const SAMPLE_NAMES = ["A1", "C2", "Ds2", "Fs2", "A2", "C3", "Ds3", "Fs3", "A3", "C4", "Ds4", "Fs4", "A4", "C5", "Ds5", "Fs5", "A5", "C6", "Ds6", "Fs6", "A6"];
 const SAMPLE_MIDI = SAMPLE_NAMES.map((_, i) => 33 + i * 3); // A1 = 33
+// CC0 FreePats studio guitar multi-samples (13 notes each, natural unlooped string sustain).
+const GUITAR_SAMPLE_NAMES = ["C2", "F2", "A2", "C3", "E3", "G3", "B3", "E4", "G4", "B4", "D5", "Gs5", "Cs6"];
+const GUITAR_SAMPLE_MIDI = [36, 41, 45, 48, 52, 55, 59, 64, 67, 71, 74, 80, 85];
+const NYLON_SAMPLE_NAMES = ["C2", "F2", "A2", "C3", "E3", "G3", "B3", "E4", "G4", "B4", "D5", "Gs5", "C6"];
+const NYLON_SAMPLE_MIDI = [36, 41, 45, 48, 52, 55, 59, 64, 67, 71, 74, 80, 84];
 
 export const INSTRUMENT_CATEGORIES = [
   { id: "all", label: "All" },
@@ -183,6 +184,9 @@ export class SoundEngine {
     this.settings = { ...DEFAULTS, ...saved };
     this.settings.instrument = normalizeInstrument(this.settings.instrument);
     this.samples = null;
+    this.guitarClean = null;
+    this.guitarJazz = null;
+    this.guitarNylon = null;
     this.loading = null;
     this.noiseBuf = null;
     this.softClipCurve = makeSoftClipCurve();
@@ -199,15 +203,20 @@ export class SoundEngine {
 
   save() { try { localStorage.setItem("studio.sound", JSON.stringify(this.settings)); } catch {} }
 
-  // Decoding needs no running context, so Salamander samples warm up before the first click.
+  // Decoding needs no running context, so Salamander piano & CC0 studio Fender guitar samples warm up together.
   preload() {
     if (this.loading) return this.loading;
     const decoder = new OfflineAudioContext(2, 1, 48000);
-    this.loading = Promise.all(SAMPLE_NAMES.map(async (name) => {
-      const r = await fetch(`/studio/samples/piano/${name}.mp3`);
-      if (!r.ok) throw new Error(`sample ${name}: ${r.status}`);
+    const loadBank = (dir, names) => Promise.all(names.map(async (name) => {
+      const r = await fetch(`/studio/samples/${dir}/${name}.mp3`);
+      if (!r.ok) throw new Error(`sample ${dir}/${name}: ${r.status}`);
       return decoder.decodeAudioData(await r.arrayBuffer());
-    })).then((buffers) => { this.samples = buffers; return buffers; })
+    }));
+    const pPiano = loadBank("piano", SAMPLE_NAMES).then((b) => { this.samples = b; return b; });
+    const pClean = loadBank("guitar-clean", GUITAR_SAMPLE_NAMES).then((b) => { this.guitarClean = b; return b; }).catch(() => null);
+    const pJazz = loadBank("guitar-jazz", GUITAR_SAMPLE_NAMES).then((b) => { this.guitarJazz = b; return b; }).catch(() => null);
+    const pNylon = loadBank("guitar-nylon", NYLON_SAMPLE_NAMES).then((b) => { this.guitarNylon = b; return b; }).catch(() => null);
+    this.loading = Promise.all([pPiano, pClean, pJazz, pNylon]).then(([piano]) => piano)
       .catch((e) => { this.loading = null; throw e; });
     return this.loading;
   }
@@ -284,10 +293,20 @@ export class SoundEngine {
   loadSoundFont(url = "/api/soundfont") { return this.soundfont.loadFromUrl(url); }
   soundFontStatus() { return { ...this.soundfont.status(), enabled: this.useSoundFont }; }
 
-  // The GM program to play from the SoundFont for this instrument, or null to synthesize it.
+  // The studio guitar multi-sample bank for this instrument when loaded, or null.
+  guitarSampleBank(id) {
+    const bank = GUITAR_PROFILES[id]?.bank;
+    if (bank === "clean" && this.guitarClean) return { buffers: this.guitarClean, midis: GUITAR_SAMPLE_MIDI };
+    if (bank === "jazz" && this.guitarJazz) return { buffers: this.guitarJazz, midis: GUITAR_SAMPLE_MIDI };
+    if (bank === "nylon" && this.guitarNylon) return { buffers: this.guitarNylon, midis: NYLON_SAMPLE_MIDI };
+    return null;
+  }
+
+  // The GM program to play from the SoundFont for this instrument, or null to use local studio samples / synth.
   soundFontProgram(id) {
     if (!this.useSoundFont || !this.soundfont.ready || !SF2_INSTRUMENTS.has(id)) return null;
     if ((id === "piano" || id === "felt") && this.samples) return null; // Salamander is the better piano
+    if (this.guitarSampleBank(id)) return null; // CC0 studio Fender multi-samples beat 1990s GM guitar by miles
     const program = GM_PROGRAMS[id];
     return program != null && this.soundfont.hasProgram(program) ? program : null;
   }
@@ -315,6 +334,11 @@ export class SoundEngine {
     const start = Math.max(when, ctx.currentTime);
     const id = normalizeInstrument(instrumentId || this.settings.instrument);
     const prof = GUITAR_PROFILES[id];
+    const gBank = this.guitarSampleBank(id);
+    if (gBank) {
+      const dest = output || (prof ? this.guitarPreviewRig(id) : null) || this.bus;
+      return this.playSampledGuitar(ctx, dest, gBank, pitch, start, velocity, prof, opts);
+    }
     const program = this.soundFontProgram(id);
     if (program != null) {
       const dest = output || (prof ? this.guitarPreviewRig(id) : null) || (isDuckable(id) ? this.duckBus : this.bus);
@@ -336,6 +360,58 @@ export class SoundEngine {
     const kind = this.resolveKind(id);
     this.output = dest;
     try { return this[kind](ctx, pitch, start, velocity); } finally { this.output = null; }
+  }
+
+  // Real studio guitar playback (13 natural unlooped CC0 multi-samples, velocity tone, singing ring).
+  playSampledGuitar(ctx, dest, bank, pitch, start, velocity, prof, opts = null) {
+    const { buffers, midis } = bank;
+    let best = 0, bestDist = Infinity;
+    for (let i = 0; i < midis.length; i++) {
+      const d = Math.abs(pitch - midis[i]);
+      if (d < bestDist) { bestDist = d; best = i; }
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buffers[best];
+    src.playbackRate.value = 2 ** ((pitch - midis[best]) / 12);
+    const v = Math.max(0.05, Math.min(1, velocity));
+    const lp = ctx.createBiquadFilter(); lp.type = "lowpass"; lp.Q.value = 0.55;
+    lp.frequency.value = 2400 + 8200 * (v ** 1.15);
+    const env = ctx.createGain();
+    const peak = 0.44 * (0.14 + 0.86 * (v ** 1.45));
+    env.gain.setValueAtTime(0.0001, start);
+    env.gain.linearRampToValueAtTime(peak, start + 0.006);
+    const nodes = [src, lp, env];
+    let lfo = null;
+    const vib = prof?.vibrato || null;
+    if (vib && src.detune && typeof ctx.createOscillator === "function") {
+      lfo = ctx.createOscillator(); lfo.type = "sine"; lfo.frequency.value = vib.rate || 4.5;
+      const lg = ctx.createGain();
+      const dly = start + (vib.delay ?? 0.45), rise = dly + (vib.rise ?? 0.42);
+      lg.gain.setValueAtTime(0, start);
+      lg.gain.setValueAtTime(0, dly);
+      lg.gain.linearRampToValueAtTime(vib.depth ?? 5, rise);
+      lfo.connect(lg).connect(src.detune);
+      lfo.start(start);
+      nodes.push(lfo, lg);
+    }
+    src.connect(lp).connect(env).connect(dest);
+    src.start(start);
+    const sus = opts?.sustain != null && Number.isFinite(opts.sustain) ? Math.max(0, Math.min(1, opts.sustain)) : (prof?.defaults?.sustain ?? 0.75);
+    const baseRel = (prof?.minRelease || 0.9) * (0.24 + 1.48 * sus);
+    const rel = Math.min(2.8, Math.max(0.14, baseRel));
+    let releasedAt = Infinity;
+    return (at) => {
+      const tr = Math.max(at ?? ctx.currentTime, start, ctx.currentTime);
+      if (tr >= releasedAt) return;
+      releasedAt = tr;
+      if (env.gain.cancelAndHoldAtTime) env.gain.cancelAndHoldAtTime(tr);
+      else { env.gain.cancelScheduledValues(tr); env.gain.setValueAtTime(env.gain.value, tr); }
+      env.gain.setTargetAtTime(0, tr, rel / 3.4);
+      const stopAt = tr + rel + 0.15;
+      try { src.stop(stopAt); } catch {}
+      if (lfo) { try { lfo.stop(stopAt); } catch {} }
+      src.onended = () => { for (const n of nodes) { try { n.disconnect(); } catch {} } };
+    };
   }
 
   // Felt from a sampled piano: the same soft hammer lowpass as the Salamander felt voice, shared per destination.
