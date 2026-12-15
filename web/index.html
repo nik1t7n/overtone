@@ -16,15 +16,18 @@
   <header class="topbar">
     <div class="top-left">
       <button class="icon-btn" type="button" id="sb-toggle" aria-label="Tracks" aria-keyshortcuts="Meta+B" aria-controls="sidebar" data-tip="Tracks  ⌘B"><svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><rect x="3.5" y="4" width="13" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 4v12" stroke="currentColor" stroke-width="1.5"/></svg></button>
-      <span class="wordmark">Overtone</span>
-      <div class="seg seg-inline mode-seg" id="mode-seg" role="group" aria-label="Interface mode">
-        <button type="button" data-mode="vibe" aria-pressed="true">Vibe</button>
-        <button type="button" data-mode="studio" aria-pressed="false">Studio</button>
-      </div>
+      <span class="brand" aria-label="Overtone">
+        <svg class="brand-mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect width="24" height="24" rx="6.5" fill="var(--ink)"/><path d="M4.5 12c1.9-7.5 5.6-7.5 7.5 0s5.6 7.5 7.5 0" fill="none" stroke="var(--amber)" stroke-width="2" stroke-linecap="round"/><path d="M4.5 12c1-3.6 2.8-3.6 3.75 0s2.8 3.6 3.75 0 2.8-3.6 3.75 0 2.8 3.6 3.75 0" fill="none" stroke="var(--layer-1)" stroke-width="1.6" stroke-linecap="round"/></svg>
+        <span class="wordmark">Overtone</span>
+      </span>
     </div>
     <div class="top-transport">
-      <button class="btn transport" id="vb-play" type="button" data-tip="Play / Stop (Space)"><svg class="i-play" viewBox="0 0 20 20" width="14" height="14"><path d="M6 4.2v11.6L15.6 10 6 4.2Z" fill="currentColor"/></svg><svg class="i-stop" viewBox="0 0 20 20" width="14" height="14"><rect x="5" y="5" width="10" height="10" rx="1.5" fill="currentColor"/></svg><span>Play</span></button>
-      <div class="seg seg-inline view-switch studio-only" role="group" aria-label="Studio view">
+      <div class="transport-bar" role="group" aria-label="Playback">
+        <button class="t-rew" id="vb-rew" type="button" aria-label="Back to start" data-tip="Start" hidden><svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M5.5 5v10M14.5 5.2v9.6L7.5 10l7-4.8Z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/></svg></button>
+        <button class="btn transport" id="vb-play" type="button" data-tip="Play / Stop (Space)"><svg class="i-play" viewBox="0 0 20 20" width="13" height="13"><path d="M6.2 4.4v11.2L15.4 10 6.2 4.4Z" fill="currentColor"/></svg><svg class="i-stop" viewBox="0 0 20 20" width="12" height="12"><rect x="5" y="5" width="10" height="10" rx="1.8" fill="currentColor"/></svg><span>Play</span></button>
+        <span class="t-time" id="vb-time" hidden>0:00</span>
+      </div>
+      <div class="view-tabs studio-only" role="group" aria-label="Studio view">
         <button type="button" id="view-tracks" aria-pressed="true">Tracks</button>
         <button type="button" id="view-piano" aria-pressed="false">Piano</button>
         <button type="button" id="view-cover" aria-pressed="false">Cover</button>
@@ -37,6 +40,11 @@
     <div class="top-right">
       <div class="vb-render-status" id="vb-render-status"></div>
       <div class="vb-studio" id="vb-studio"></div>
+      <div class="seg seg-inline mode-seg" id="mode-seg" role="group" aria-label="Interface mode">
+        <button type="button" data-mode="vibe" aria-pressed="true">Vibe</button>
+        <button type="button" data-mode="studio" aria-pressed="false">Studio</button>
+      </div>
+      <span class="top-sep" aria-hidden="true"></span>
       <button class="icon-btn" id="vb-ver" type="button" aria-label="Song settings and versions" aria-haspopup="menu" data-tip="Song settings">
         <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><path d="M4 6h8m4 0h0M4 14h4m4 0h4M4 10h2m4 0h6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="14" cy="6" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="8" cy="10" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="10" cy="14" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
       </button>

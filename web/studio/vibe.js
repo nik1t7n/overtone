@@ -306,6 +306,13 @@ export function createVibe(hooks) {
     $("vb-play").classList.toggle("on", engine.playing);
     hooks.onTransport?.(engine.playing);
     $("vb-play").lastChild.textContent = engine.playing ? "Stop" : "Play";
+    const hasAudio = ir.layers.length > 0;
+    const rew = $("vb-rew"), tm = $("vb-time");
+    if (rew) rew.hidden = !hasAudio;
+    if (tm) {
+      tm.hidden = !hasAudio;
+      if (hasAudio && !engine.playing && !(engine.beat > 0)) tm.textContent = "0:00";
+    }
     const ver = $("vb-ver");
     const vLabel = history.version || history.branchLabel(history.branch);
     ver.dataset.tip = vLabel ? `Song settings · ${vLabel}` : "Song settings";
@@ -730,6 +737,8 @@ export function createVibe(hooks) {
   function drawPlayhead(beat) {
     const bpb = meterBeats(ir.meter), bar = Math.floor(beat / bpb) + 1, inBar = Math.floor(beat % bpb) + 1;
     $("vb-pos").textContent = `Bar ${bar}.${inBar}`;
+    const tm = $("vb-time");
+    if (tm && ir.layers.length) tm.textContent = fmt((beat * 60) / (ir.bpm || 120));
     if (ir.layers.length) waveTick(beat);
     const first = lanes.querySelector(".vb-clip");
     if (!first) return;
@@ -1714,12 +1723,12 @@ export function createVibe(hooks) {
     }
     // Studio audio only: Export is the WAV. With note layers it opens WAV, MIDI and ABC.
     if (hasDraft()) {
-      const e = btn("btn primary vb-export", "", (ev) => openExportMenu(ev.currentTarget)); e.id = "vb-export"; e.disabled = exporting;
+      const e = btn("btn vb-export", "", (ev) => openExportMenu(ev.currentTarget)); e.id = "vb-export"; e.disabled = exporting;
       e.append(document.createTextNode(exporting ? "Exporting..." : "Export")); e.insertAdjacentHTML("beforeend", ICON.chev);
       e.setAttribute("aria-haspopup", "menu");
       host.append(e);
     } else if (canWav()) {
-      const e = btn("btn primary", exporting ? "Exporting..." : "Export", exportMaster); e.id = "vb-export"; e.disabled = exporting;
+      const e = btn("btn", exporting ? "Exporting..." : "Export", exportMaster); e.id = "vb-export"; e.disabled = exporting;
       e.title = "Master WAV, 48 kHz 16-bit, the mix as you hear it";
       host.append(e);
     }
@@ -2149,6 +2158,7 @@ export function createVibe(hooks) {
 
   // ---------- wire static controls
   $("vb-play").onclick = () => { engine.toggle(); renderTransport(); };
+  if ($("vb-rew")) $("vb-rew").onclick = () => { engine.seek(0); drawPlayhead(0); };
   $("vb-bpm").onchange = () => {
     leaveAb();
     const v = Number($("vb-bpm").value);
