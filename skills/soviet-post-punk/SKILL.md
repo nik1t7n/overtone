@@ -27,10 +27,10 @@ Intro 45 (bass alone or bass plus drums) -> Verse 64 -> Bridge 54 (drop the guit
 {"op":"generate_bassline","layerId":"bass","chords":["Am","F","C","G"],"style":"post_punk","energy":70}
 {"op":"generate_drum_groove","layerId":"drums","style":"post_punk","energy":65}
 {"op":"apply_chord_progression","layerId":"pad","chords":["Am","F","C","G"],"voicing":"pad","octave":4,"energy":40}
-{"op":"set_layer_fx","layerId":"bass","chorus":45,"drive":15}
-{"op":"set_layer_fx","layerId":"gtr","drive":18,"chorus":82,"delay":44,"reverb":46,"sustain":88,"tone":52,"pan":-18}
+{"op":"set_layer_fx","layerId":"bass","chorus":42,"drive":8}
+{"op":"set_layer_fx","layerId":"gtr","drive":0,"chorus":62,"delay":34,"reverb":36,"sustain":82,"tone":58,"pan":-18}
 ```
-Bus: `{"op":"set_bus","warmth":55,"space":50,"glue":55,"sidechain":0}`. Keep `apply_groove` swing at 0.
+Bus: `{"op":"set_bus","warmth":24,"space":42,"glue":40,"sidechain":0}`. Keep `apply_groove` swing at 0 and keep `drive: 0` on clean post-punk guitar so it stays crystal-clear like a Roland JC-120 (only raise `drive` when the user asks for overdrive/crunch).
 
 ## Production rules
 - Bass up front, guitar singing through Roland JC-120 stereo chorus + warm analog tape echo, vocal dry and close.

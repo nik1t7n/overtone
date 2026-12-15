@@ -45,13 +45,15 @@ const tapeCurve = () => (sharedTape ||= makeTapeCurve());
 const tubeCurve = () => (sharedTube ||= makeTubeCurve());
 const safetyCurve = () => (sharedSafety ||= makeSafetyCurve());
 
-// Authentic speaker cabinet & acoustic body formant profiles for guitars (warm studio tone, zero nasal honk).
+// Authentic speaker cabinet & acoustic body formant profiles for guitars.
+// Clean / Post-Punk / Jazz run through crystal-clean solid-state headroom (JC-120 style, zero dirt at drive=0);
+// Overdrive / Metal engage the asymmetric tube crunch stage.
 export const GUITAR_RIGS = {
-  postpunk: { hp: 90,  lp: 4900, peaks: [[240, 0.85, 2.6], [1100, 0.9, 1.0], [2600, 1.3, -1.8]], comp: true, tube: true, baseDrive: 0.12 },
-  clean:    { hp: 85,  lp: 6400, peaks: [[250, 0.85, 2.0], [2500, 1.2, -1.2]], comp: true, tube: true, baseDrive: 0.08 },
-  overdrive:{ hp: 100, lp: 3800, peaks: [[220, 0.9, 2.8], [950, 1.0, 2.5], [3200, 1.4, -2.5]], comp: true, tube: true, baseDrive: 0.55 },
-  metal:    { hp: 115, lp: 4200, peaks: [[180, 1.1, 3.0], [720, 1.3, -3.5], [2400, 1.1, 2.0]], comp: true, tube: true, baseDrive: 0.82 },
-  acoustic: { hp: 80,  lp: 8500, peaks: [[200, 1.0, 2.0], [3200, 1.1, 0.8]], comp: false, tube: false, baseDrive: 0.02 },
+  postpunk: { hp: 95,  lp: 6800, peaks: [[240, 0.85, 1.8], [3200, 1.1, 0.9]], comp: true, tube: false, baseDrive: 0.0 },
+  clean:    { hp: 90,  lp: 7400, peaks: [[240, 0.85, 1.5]], comp: true, tube: false, baseDrive: 0.0 },
+  overdrive:{ hp: 100, lp: 3900, peaks: [[220, 0.9, 2.4], [950, 1.0, 2.2], [3200, 1.4, -2.5]], comp: true, tube: true, baseDrive: 0.48 },
+  metal:    { hp: 115, lp: 4200, peaks: [[180, 1.1, 3.0], [720, 1.3, -3.5], [2400, 1.1, 2.0]], comp: true, tube: true, baseDrive: 0.78 },
+  acoustic: { hp: 80,  lp: 9000, peaks: [[200, 1.0, 1.6], [3400, 1.1, 0.6]], comp: false, tube: false, baseDrive: 0.0 },
 };
 
 // Small-signal gain of a curve at 0, so a drive stage can be made level-neutral.
@@ -197,11 +199,11 @@ export class MasterBus {
     const nodes = [input];
     let chain = input;
 
-    // Optional optical sustain compressor (evens out guitar pick attack and lifts singing sustain body).
+    // Gentle optical leveling compressor (evens pick dynamics cleanly without pumping or crunch).
     if (spec?.comp && typeof ctx.createDynamicsCompressor === "function") {
       const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -20; comp.knee.value = 14; comp.ratio.value = 3.2;
-      comp.attack.value = 0.012; comp.release.value = 0.22;
+      comp.threshold.value = spec.tube ? -18 : -14; comp.knee.value = 18; comp.ratio.value = spec.tube ? 3.0 : 2.0;
+      comp.attack.value = 0.015; comp.release.value = 0.22;
       chain.connect(comp); chain = comp; nodes.push(comp);
     }
 
@@ -296,10 +298,12 @@ export class MasterBus {
     const baseDrive = spec ? spec.baseDrive : 0;
     const setFx = (f = {}, at = null) => {
       const t = at ?? ctx.currentTime, c = normalizeFx(f);
-      const drv = clamp(Math.max(c.drive, baseDrive * 0.55) + c.drive * 0.75, 0, 1);
-      const k = spec?.tube ? (0.35 + 3.4 * drv) : (0.25 + 2.75 * drv);
+      const drv = clamp(Math.max(c.drive, baseDrive * 0.5), 0, 1);
+      // At drive = 0, pre.gain sits deep in the linear zone (0.10 -> THD < 0.1%, crystal clean!);
+      // pushing Drive up smoothly saturates into warm tube/tape overdrive.
+      const k = spec?.tube ? (0.14 + 2.8 * (drv ** 1.25)) : (0.10 + 2.4 * (drv ** 1.35));
       ramp(pre.gain, k, t);
-      ramp(post.gain, 1 / Math.max(0.3, k * slope * (spec?.tube ? 0.78 : 1)), t);
+      ramp(post.gain, 1 / Math.max(0.08, k * slope * (spec?.tube ? 0.84 : 1)), t);
       ramp(chGainL.gain, 0.34 * c.chorus, t);
       ramp(chGainR.gain, 0.32 * c.chorus, t);
       ramp(dry.gain, 1 - 0.12 * c.chorus, t);

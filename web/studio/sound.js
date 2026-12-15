@@ -14,45 +14,45 @@ import { SoundFontBank, GM_PROGRAMS, SF2_INSTRUMENTS } from "./soundfont.js";
 export const GUITAR_PROFILES = {
   postpunk_guitar: {
     rig: "postpunk", bank: "clean", minRelease: 1.05, releaseScale: 2.1, vibrato: null,
-    defaults: { drive: 0.14, chorus: 0.65, delay: 0.36, reverb: 0.38, tone: 0.56, sustain: 0.80 },
+    defaults: { drive: 0.0, chorus: 0.62, delay: 0.34, reverb: 0.36, tone: 0.58, sustain: 0.80 },
   },
   eguitar: {
     rig: "clean", bank: "clean", minRelease: 0.95, releaseScale: 1.9, vibrato: null,
-    defaults: { drive: 0.10, chorus: 0.46, delay: 0.26, reverb: 0.32, tone: 0.58, sustain: 0.74 },
+    defaults: { drive: 0.0, chorus: 0.42, delay: 0.24, reverb: 0.30, tone: 0.60, sustain: 0.74 },
   },
   jazz_guitar: {
     rig: "clean", bank: "jazz", minRelease: 1.05, releaseScale: 2.0, vibrato: null,
-    defaults: { drive: 0.12, chorus: 0.22, delay: 0.22, reverb: 0.30, tone: 0.48, sustain: 0.80 },
+    defaults: { drive: 0.0, chorus: 0.18, delay: 0.20, reverb: 0.28, tone: 0.50, sustain: 0.80 },
   },
   steel_guitar: {
     rig: "acoustic", bank: null, minRelease: 0.95, releaseScale: 1.9, vibrato: null,
-    defaults: { drive: 0.02, chorus: 0.08, delay: 0.06, reverb: 0.26, tone: 0.54, sustain: 0.76 },
+    defaults: { drive: 0.0, chorus: 0.06, delay: 0.06, reverb: 0.26, tone: 0.56, sustain: 0.76 },
   },
   pluck: {
     rig: "acoustic", bank: "nylon", minRelease: 1.05, releaseScale: 1.9, vibrato: null,
-    defaults: { drive: 0.0, chorus: 0.05, delay: 0.04, reverb: 0.24, tone: 0.50, sustain: 0.78 },
+    defaults: { drive: 0.0, chorus: 0.04, delay: 0.04, reverb: 0.24, tone: 0.54, sustain: 0.78 },
   },
   rock_guitar: {
     rig: "overdrive", bank: "clean", minRelease: 0.82, releaseScale: 1.8,
     vibrato: { rate: 4.5, depth: 5, delay: 0.45, rise: 0.42 },
-    defaults: { drive: 0.54, chorus: 0.16, delay: 0.28, reverb: 0.32, tone: 0.54, sustain: 0.78 },
+    defaults: { drive: 0.52, chorus: 0.14, delay: 0.28, reverb: 0.32, tone: 0.54, sustain: 0.78 },
   },
   metal_guitar: {
     rig: "metal", bank: "clean", minRelease: 0.26, releaseScale: 1.1, vibrato: null,
-    defaults: { drive: 0.78, chorus: 0.10, delay: 0.08, reverb: 0.18, tone: 0.58, sustain: 0.42 },
+    defaults: { drive: 0.78, chorus: 0.08, delay: 0.08, reverb: 0.18, tone: 0.58, sustain: 0.42 },
   },
   synth_guitar: {
     rig: "overdrive", bank: null, minRelease: 0.50, releaseScale: 1.5, vibrato: null,
-    defaults: { drive: 0.50, chorus: 0.20, delay: 0.22, reverb: 0.28, tone: 0.60, sustain: 0.68 },
+    defaults: { drive: 0.48, chorus: 0.18, delay: 0.22, reverb: 0.28, tone: 0.60, sustain: 0.68 },
   },
 };
 
 export const GUITAR_PRESETS = [
-  { id: "kino", label: "Kino Chorus", fx: { drive: 0.14, chorus: 0.65, delay: 0.36, reverb: 0.38, tone: 0.56, sustain: 0.80 } },
-  { id: "singing", label: "Singing Lead", fx: { drive: 0.54, chorus: 0.20, delay: 0.32, reverb: 0.36, tone: 0.54, sustain: 0.84 } },
-  { id: "warm", label: "Warm Clean", fx: { drive: 0.10, chorus: 0.22, delay: 0.20, reverb: 0.28, tone: 0.46, sustain: 0.76 } },
-  { id: "shoegaze", label: "Shoegaze", fx: { drive: 0.30, chorus: 0.85, delay: 0.58, reverb: 0.68, tone: 0.50, sustain: 0.90 } },
-  { id: "tight", label: "Dry Tight", fx: { drive: 0.58, chorus: 0.04, delay: 0.04, reverb: 0.12, tone: 0.62, sustain: 0.32 } },
+  { id: "kino", label: "Kino Chorus", fx: { drive: 0.0, chorus: 0.62, delay: 0.34, reverb: 0.36, tone: 0.58, sustain: 0.80 } },
+  { id: "singing", label: "Singing Lead", fx: { drive: 0.52, chorus: 0.18, delay: 0.32, reverb: 0.34, tone: 0.54, sustain: 0.84 } },
+  { id: "warm", label: "Warm Clean", fx: { drive: 0.0, chorus: 0.20, delay: 0.18, reverb: 0.28, tone: 0.48, sustain: 0.76 } },
+  { id: "shoegaze", label: "Shoegaze", fx: { drive: 0.24, chorus: 0.82, delay: 0.56, reverb: 0.65, tone: 0.52, sustain: 0.90 } },
+  { id: "tight", label: "Dry Tight", fx: { drive: 0.0, chorus: 0.0, delay: 0.0, reverb: 0.10, tone: 0.64, sustain: 0.32 } },
 ];
 
 export function effectiveLayerFx(instrumentId, rawFx = {}) {
@@ -374,10 +374,10 @@ export class SoundEngine {
     src.buffer = buffers[best];
     src.playbackRate.value = 2 ** ((pitch - midis[best]) / 12);
     const v = Math.max(0.05, Math.min(1, velocity));
-    const lp = ctx.createBiquadFilter(); lp.type = "lowpass"; lp.Q.value = 0.55;
-    lp.frequency.value = 2400 + 8200 * (v ** 1.15);
+    const lp = ctx.createBiquadFilter(); lp.type = "lowpass"; lp.Q.value = 0.5;
+    lp.frequency.value = 3200 + 10000 * (v ** 1.1);
     const env = ctx.createGain();
-    const peak = 0.44 * (0.14 + 0.86 * (v ** 1.45));
+    const peak = 0.35 * (0.16 + 0.84 * (v ** 1.4));
     env.gain.setValueAtTime(0.0001, start);
     env.gain.linearRampToValueAtTime(peak, start + 0.006);
     const nodes = [src, lp, env];
