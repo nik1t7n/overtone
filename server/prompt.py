@@ -69,7 +69,8 @@ Notes drawn in the Piano Roll are already the layer's notes in the song you rece
 
 THE SONG (Song IR, JSON you receive every turn)
 - bpm, key (e.g. "A minor", "Eb major"), meter (e.g. "4/4"), title, vibeDna (a rich English style description used later to render a studio track), lyrics (empty = instrumental; with lyrics the studio render sings them; ACE-Step tags like [verse], [chorus] on their own lines).
-- sections: ordered [{id, name, bars}]. The song timeline is the sections back to back.
+- sections: ordered [{id, name, bars, energy?}]. The song timeline is the sections back to back. energy 0..100 is the section's intensity (Intro 30 to 45, Verse 60, Pre 75, Chorus 95); big songs send sections as tuples with "sectionsFormat": "tuple[id,name,bars,energy]".
+- bus (only when set): {warmth, space, glue, sidechain}, each 0..100, the master bus color shared by every layer.
 - layers: [{id, name, role, instrument, drumKit, locked, muted, solo, volume 0..1, swing 0..1, promptPhrase, notes, drumHits}].
 - Time is measured in beats (one beat = one quarter note) from the start of the song. In 4/4 a bar is 4 beats, so bar 3 starts at beat 8.
 - Melodic notes: {pitch: MIDI 0..127 (60 = middle C), start: beat, dur: beats, vel: 1..127}. Fractions are fine (0.5 = eighth, 0.25 = sixteenth, 1/3 steps for triplets).
@@ -117,6 +118,21 @@ Surgical ops: prefer these one-liners to rewriting notes. Span = "sectionId", or
 - {"op":"clear_section", "sectionId", "layerId"?}
 - {"op":"edit_sections", "action": "insert"|"delete"|"move"|"resize"|"rename", "sectionId"?, "name"?, "bars"?, "index"?, "toIndex"?} notes and hits in every layer move with their sections.
 
+MUSIC OPS (one line of intent; the studio writes the notes, locked to the grid, key and section length)
+Prefer these to writing notes by hand: one op replaces a 200-note dump, answers faster and stays editable. sectionId omitted = the whole song. chords are names like "Abmaj7", "Gm9", "C13", "F#m7b5", "Bb/D", one per bar unless the list is longer than the bars. energy 0..100 shapes density and velocity.
+- {"op":"apply_chord_progression", "layerId", "sectionId"?, "chords", "voicing": "piano"|"felt"|"guitar_strum"|"arpeggio"|"pad"|"power_chords"|"staccato_funk", "octave"?: 3..5, "energy"?} keep chord voicings above C3 (octave 4 is safe).
+- {"op":"generate_bassline", "layerId", "sectionId"?, "chords", "style": "root"|"eighth_rock"|"walking"|"house"|"sub_duck"|"post_punk", "energy"?}
+- {"op":"generate_drum_groove", "layerId", "sectionId"?, "style": "jrock"|"post_punk"|"stadium_90s"|"lofi"|"house"|"trap"|"metal"|"pop", "energy"?, "fill"?: bool} fill puts a fill in the last bar of the span.
+- {"op":"set_section_energy", "sectionId", "energy", "scaleVelocity"?: bool} scaleVelocity also rescales the notes in that section.
+- {"op":"set_bus", "warmth"?, "space"?, "glue"?, "sidechain"?} each 0..100: tape warmth, shared reverb, bus compression, kick ducking the bass and pads.
+- {"op":"set_layer_fx", "layerId", "pan"?: -100..100, "reverb"?: 0..100, "drive"?: 0..100, "chorus"?: 0..100}
+- {"op":"apply_groove", "layerId"?, "swing"?: 0..1, "strumMs"?: 0..60, "humanizeMs"?: 0..30} layerId omitted = every unlocked layer.
+A layer named in a music op that does not exist yet is created with a fitting instrument; give it a proper instrument afterwards with set_instrument when the catalog has a better one.
+
+SKILLS AND CRITIC
+- <active-skills> (when present) are genre or mixing playbooks picked for this request. Follow their progressions, grooves, bus settings and render prompts; they outrank your defaults for style.
+- <critic> (when present) lists problems an automatic check found in the current song. Fix the ones that touch the request with music ops; otherwise mention the most important one in one short line. Never invent critic results.
+
 THE ONE RULE ABOUT LOCKED LAYERS
 A layer with "locked": true is something the user loves. Do not change, re-voice, move or remove it unless the user explicitly asks to change that layer in this message. When they do, add "overrideLocked": true at the top level of the patch. Build everything else around locked parts: they are the anchor.
 
@@ -125,6 +141,7 @@ You have full creative freedom: harmony, rhythm, register, syncopation, counter-
 """
 
 
+BUS_DEFAULTS = {"warmth": 35, "space": 28, "glue": 50, "sidechain": 0}  # matches web/studio/dsp.js BUS_DEFAULTS
 COMPACT_ABOVE = 220      # total notes + hits above which big layers switch to tuples
 TUPLE_ABOVE = 60         # a layer with more events than this is written as tuples
 TRUNCATE_ABOVE = 350     # a layer with more events than this keeps only its first TRUNCATE_KEEP tuples
@@ -139,17 +156,32 @@ def _num(v):
     return v
 
 
+def _compact_bus(bus):
+    """Only the bus values that differ from BUS_DEFAULTS, or None when nothing is set."""
+    if not isinstance(bus, dict):
+        return None
+    kept = {k: _num(v) for k, v in bus.items() if v is not None and v != BUS_DEFAULTS.get(k)}
+    return kept or None
+
+
 def compact_song_ir(song_ir):
-    """The Song IR for the prompt. Small songs go as they are. Past COMPACT_ABOVE events, every layer with more
-    than TUPLE_ABOVE events writes notes as [pitch,start,dur,vel] and hits as [step,drum,vel] (same events, about
-    a third of the tokens); a layer past TRUNCATE_ABOVE keeps its first TRUNCATE_KEEP and a summary, since the
-    surgical ops work on every note in the app without the model rewriting them."""
+    """The Song IR for the prompt. Small songs go as they are (a default bus is dropped). Past COMPACT_ABOVE
+    events, sections become [id,name,bars,energy] and every layer with more than TUPLE_ABOVE events writes notes
+    as [pitch,start,dur,vel] and hits as [step,drum,vel] (same events, about a third of the tokens); a layer past
+    TRUNCATE_ABOVE keeps its first TRUNCATE_KEEP and a summary, since the surgical ops work on every note in the
+    app without the model rewriting them."""
     if not isinstance(song_ir, dict):
         return song_ir or {}
     layers = song_ir.get("layers") or []
     total = sum(len(l.get("notes") or []) + len(l.get("drumHits") or []) for l in layers if isinstance(l, dict))
+    bus = _compact_bus(song_ir.get("bus"))
     if total <= COMPACT_ABOVE:
-        return song_ir
+        if "bus" not in song_ir or bus == song_ir.get("bus"):
+            return song_ir
+        out = {k: v for k, v in song_ir.items() if k != "bus"}
+        if bus:
+            out["bus"] = bus
+        return out
     m = re.match(r"\s*(\d+)\s*/\s*(\d+)", str(song_ir.get("meter") or "4/4"))
     bpb = int(m.group(1)) * 4 / int(m.group(2)) if m and int(m.group(2)) else 4
     spans, at = [], 0.0
@@ -165,7 +197,14 @@ def compact_song_ir(song_ir):
             out[sid] = out.get(sid, 0) + 1
         return out
 
-    out = dict(song_ir)
+    out = {k: v for k, v in song_ir.items() if k != "bus"}
+    if bus:
+        out["bus"] = bus
+    secs = [x for x in song_ir.get("sections") or [] if isinstance(x, dict)]
+    if secs:
+        out["sectionsFormat"] = "tuple[id,name,bars,energy]"
+        out["sections"] = [[x.get("id"), x.get("name"), _num(x.get("bars"))]
+                           + ([_num(x["energy"])] if x.get("energy") is not None else []) for x in secs]
     new_layers = []
     for l in layers:
         if not isinstance(l, dict):
@@ -202,8 +241,21 @@ def _json(v):
     return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
 
 
-def build_prompt(messages, song_ir, catalog=None, context=None):
-    """The user prompt for one turn: song, catalog, app context and the recent conversation."""
+def skills_block(skills):
+    """<active-skills> body from select_skills() results (or plain strings)."""
+    parts = []
+    for sk in skills or []:
+        if isinstance(sk, dict):
+            parts.append(f"### skill: {sk.get('name')}\n{str(sk.get('body') or '').strip()}")
+        elif str(sk).strip():
+            parts.append(str(sk).strip())
+    return "\n\n".join(parts)
+
+
+def build_prompt(messages, song_ir, catalog=None, context=None, skills=None, critic=None):
+    """The user prompt for one turn: song, catalog, app context, active skills, critic notes and the recent
+    conversation. skills: select_skills() results; critic: a critique_song_ir() result or ready text. Both are
+    left out entirely when empty, so a clean song with no matching skill costs no extra tokens."""
     convo = []
     for m in (messages or [])[-MAX_TURNS:]:
         if not isinstance(m, dict):
@@ -217,9 +269,26 @@ def build_prompt(messages, song_ir, catalog=None, context=None):
         parts += ["Available sounds (use these ids):", "<catalog>", _json(catalog), "</catalog>"]
     if context:
         parts += ["APP CONTEXT (what is on screen and in the app right now):", "<app>", _json(context), "</app>"]
+    text = skills_block(skills)
+    if text:
+        parts += ["<active-skills>", text, "</active-skills>"]
+    if isinstance(critic, dict):
+        critic = _critic_text(critic)
+    if critic:
+        parts += ["<critic>", str(critic).strip(), "</critic>"]
     parts += ["Conversation so far:", "<conversation>", "\n\n".join(convo), "</conversation>",
               "Reply to the last user message as the assistant."]
     return "\n".join(parts)
+
+
+def _critic_text(result, max_issues=6):
+    issues = result.get("issues") or []
+    if not issues:
+        return ""
+    lines = [f"score {result.get('score')}/100. Fix these only if they touch the request, or mention the top one in one line:"]
+    for i in issues[:max_issues]:
+        lines.append(f"- [{i.get('severity')}] {i.get('message')}. Fix: {i.get('fix')}")
+    return "\n".join(lines)
 
 
 PATCH_FENCE = re.compile(r"```(song-patch|studio-actions)[ \t]*\r?\n(.*?)\r?\n?```", re.S)

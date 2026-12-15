@@ -9,8 +9,9 @@ import { createAssistant } from "./assistant.js";
 import { encodeWav, isStandalone } from "./stems.js";
 import { meterBeats, totalBars, keyToAbc, isStem, isDrums } from "./song_ir.js";
 
-// One screen: the topbar carries the Vibe transport, the left sidebar is the track library, the center is the Vibe
-// arrangement with the Piano Roll as a bottom drawer on its layers, and the assistant runs down the right side.
+// One screen in two grades. Vibe (default): the song as one Energy Wave with instrument tiles. Studio: the multitrack
+// lanes with the master bus strip, the Piano Roll and Cover. The left sidebar is the track library, the Producer runs
+// down the right side, and the topbar carries the mode, the transport and the Before / vN compare.
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -34,6 +35,8 @@ const state = {
   sidebarOpen: true,
   rollOpen: false,
   editingLayerId: null,        // the Vibe layer the Piano Roll edits
+  mode: "vibe",                // "vibe" | "studio"
+  studioView: "tracks",        // "tracks" | "piano" | "cover"
 };
 
 // ---------- storage & URL state
@@ -42,6 +45,7 @@ const LS = {
   player: "studio.player.v1",
   cache: "studio.cache.v1",
   sidebar: "studio.sidebar.open",
+  mode: "studio.mode",
 };
 const loadJSON = (k, fallback = null) => {
   try { const raw = localStorage.getItem(k); return raw ? JSON.parse(raw) : fallback; } catch { return fallback; }
@@ -59,6 +63,7 @@ function readUrl() {
     branch: sp.get("branch") || null,
     v: sp.get("v") || null,
     view: sp.get("view") || null,
+    mode: sp.get("mode") || null,
   };
 }
 
@@ -66,7 +71,9 @@ function buildUrl() {
   const sp = new URLSearchParams();
   const { branch, v } = vibe.urlParams();
   if (v) { sp.set("branch", branch); sp.set("v", v); }
+  if (state.mode === "studio") sp.set("mode", "studio");
   if (state.rollOpen) sp.set("view", "piano");
+  else if (state.mode === "studio" && state.studioView === "cover") sp.set("view", "cover");
   if (state.drawer) sp.set("track", state.drawer);
   if (state.query) sp.set("q", state.query);
   const qs = sp.toString();
@@ -224,6 +231,7 @@ async function loadLibrary({ append = false } = {}) {
     $("more").hidden = !page.more;
     if (!state.order.length) list.replaceChildren(el("li", "empty", state.query ? "No matches" : "No tracks yet"));
     if (!state.query && !append) scheduleCacheSave();
+    if (state.mode === "studio" && state.studioView === "cover") renderCoverPanel();
     if (!state.stems) vibe.refreshCaps();
     prefetchDetails(page.sessions.map((s) => s.id));
   } catch (e) { failed(e); }
@@ -448,6 +456,10 @@ document.addEventListener("keydown", (e) => {
     if (state.rollOpen && !typing(e.target) && !document.querySelector(":popover-open, dialog[open]")) { closeRoll(); return; }
   }
   if (typing(e.target)) return;
+  // Tab flips Before / vN without touching playback (only when this version has one before it).
+  if (e.key === "Tab" && !e.altKey && !e.shiftKey && !e.metaKey && !e.ctrlKey && !document.querySelector("dialog[open]") && vibe.canCompare()) {
+    e.preventDefault(); vibe.toggleAb(); return;
+  }
   if (state.rollOpen && roll && !document.querySelector(":popover-open")) { if (roll.key(e)) return; }
   if (e.code !== "Space" || e.repeat || e.target.closest?.("button, a")) return;
   e.preventDefault();
@@ -569,9 +581,30 @@ const syncCoverFields = () => {
   $("cover-strength-row").hidden = !vibe.caps?.cover;
   $("v-cover-strength").textContent = Number($("cover-strength").value).toFixed(2);
 };
+// The Cover form lives in the dialog and, in Studio · Cover, inline under a track picker: one form, moved between them.
+const coverBody = $("cover-dialog").querySelector(".modal-body");
+function renderCoverPanel() {
+  const sel = $("cover-source"), none = $("cover-none");
+  const done = state.order.map((id) => state.items.get(id)).filter((it) => it && finished(it));
+  sel.replaceChildren(...done.map((it) => new Option(it.title || "Untitled", it.id)));
+  const ok = !state.standalone && done.length > 0;
+  sel.closest("label").hidden = !ok;
+  none.hidden = ok;
+  none.textContent = state.standalone ? "Connect a local audio engine to make covers" : "Finished tracks from the library can be covered here";
+  if (!ok) { coverBody.hidden = true; return; }
+  if (!done.some((it) => it.id === state.coverFor)) state.coverFor = done[0].id;
+  sel.value = state.coverFor;
+  coverBody.hidden = false;
+  $("cp-inner").append(coverBody);
+  syncCoverFields();
+}
+$("cover-source").onchange = () => { state.coverFor = $("cover-source").value; };
+$("cover-dialog").addEventListener("close", () => { if (state.mode === "studio" && state.studioView === "cover") renderCoverPanel(); });
+
 function openCoverDialog(id) {
   const item = state.items.get(id); if (!item) return;
   state.coverFor = id;
+  $("cover-dialog").append(coverBody); coverBody.hidden = false;
   $("cover-title").textContent = `Cover of ${item.title || "Untitled"}`;
   syncCoverFields();
   $("cover-dialog").showModal();
@@ -590,7 +623,7 @@ $("cover-make").onclick = async () => {
     await makeCover(state.items.get(state.coverFor), {
       style: text, keepLyrics, lyrics: keepLyrics ? "" : $("cover-lyrics").value, strength: native ? Number($("cover-strength").value) : null, native,
     });
-    $("cover-dialog").close();
+    if ($("cover-dialog").open) $("cover-dialog").close(); else toast("Cover started");
   } catch (e) { failed(e); }
   finally { button.disabled = false; }
 };
@@ -675,12 +708,44 @@ function switchRollLayer(i) {
 const center = document.querySelector(".center");
 
 function syncViewSwitch() {
-  center.classList.toggle("mode-piano", state.rollOpen);
-  $("view-tracks").setAttribute("aria-pressed", String(!state.rollOpen));
-  $("view-piano").setAttribute("aria-pressed", String(state.rollOpen));
+  if (state.rollOpen) state.studioView = "piano";
+  else if (state.studioView === "piano") state.studioView = "tracks";
+  const view = state.studioView;
+  center.classList.toggle("mode-piano", view === "piano");
+  center.classList.toggle("mode-cover", view === "cover");
+  $("cover-panel").hidden = view !== "cover";
+  for (const [id, v] of [["view-tracks", "tracks"], ["view-piano", "piano"], ["view-cover", "cover"]]) $(id).setAttribute("aria-pressed", String(view === v));
+}
+
+// ---------- Vibe | Studio
+function setMode(mode, { save = true, sync = true } = {}) {
+  const next = mode === "studio" ? "studio" : "vibe";
+  if (next === "vibe" && state.rollOpen) closeRoll({ sync: false });
+  state.mode = next;
+  app.classList.toggle("is-vibe", next === "vibe");
+  app.classList.toggle("is-studio", next === "studio");
+  for (const b of $("mode-seg").children) b.setAttribute("aria-pressed", String(b.dataset.mode === next));
+  if (save) try { localStorage.setItem(LS.mode, next); } catch {}
+  if (next === "studio" && state.studioView === "cover") renderCoverPanel();
+  if (sync) syncUrl();
+  requestAnimationFrame(() => { vibe.redraw(); if (state.rollOpen) roll?.layout(); });
+}
+for (const b of $("mode-seg").children) b.onclick = () => setMode(b.dataset.mode);
+
+function setStudioView(view) {
+  setMode("studio", { sync: false });
+  if (view === "piano") { toggleRoll(true); syncUrl(); return; }
+  if (state.rollOpen) closeRoll({ sync: false });
+  state.studioView = view === "cover" ? "cover" : "tracks";
+  syncViewSwitch();
+  if (state.studioView === "cover") renderCoverPanel();
+  syncUrl();
+  requestAnimationFrame(() => vibe.redraw());
 }
 
 function openRoll() {
+  if (state.mode !== "studio") setMode("studio", { sync: false });
+  vibe.leaveAb();
   if (!state.rollOpen) {
     state.rollOpen = true;
     $("roll-drawer").hidden = false;
@@ -691,18 +756,31 @@ function openRoll() {
   requestAnimationFrame(() => roll.layout());
 }
 
-function closeRoll() {
+function closeRoll({ sync = true } = {}) {
   if (!state.rollOpen) return;
   vibe.commitRollEdits();
   roll?.releaseHeld(); roll?.stop();
   state.rollOpen = false; state.editingLayerId = null;
   $("roll-drawer").hidden = true;
   syncViewSwitch();
-  syncUrl();
+  if (sync) syncUrl();
   requestAnimationFrame(() => vibe.redraw());
 }
-$("view-tracks").onclick = () => closeRoll();
-$("view-piano").onclick = () => toggleRoll(true);
+$("view-tracks").onclick = () => setStudioView("tracks");
+$("view-piano").onclick = () => setStudioView("piano");
+$("view-cover").onclick = () => setStudioView("cover");
+
+// Scale Lock: on by default, remembered; the roll dims out-of-key rows and snaps every placed pitch into the key.
+function syncScaleLock() {
+  const on = roll ? roll.scaleLock : (() => { try { return localStorage.getItem("studio.roll.scaleLock") !== "0"; } catch { return true; } })();
+  $("roll-scale-lock").setAttribute("aria-pressed", String(on));
+}
+$("roll-scale-lock").onclick = () => {
+  ensureRoll();
+  roll.setScaleLock(!roll.scaleLock);
+  syncScaleLock();
+};
+syncScaleLock();
 
 // The roll's model from the song: all melodic layers as voices, the given layer active.
 function loadRoll(layerId, ir, { keepView = false } = {}) {
@@ -717,6 +795,7 @@ function loadRoll(layerId, ir, { keepView = false } = {}) {
   };
   rollVibeSent = new Map(rollModel.voices.map((v) => [v.vibeLayerId, notesSig(v.notes)]));
   roll.voiceInstruments = {};
+  roll.setScaleKey(ir.key);
   roll.setModel(rollModel, { keepRange: keepView });
   layers.forEach((l, i) => roll.setVoiceInstrument(l.instrument, i));
   const active = Math.max(0, layers.findIndex((l) => l.id === layerId));
@@ -952,7 +1031,9 @@ const vibe = createVibe({
   composeScore,
   uploadAudio: (file) => uploadAudio(file),
   onTransport: (playing) => { if (playing && player.playing) player.pause(); },
-  onSongChange: () => followSong(),
+  onSongChange: () => { followSong(); assistant?.refreshChips(); },
+  focusProducer: (prefix) => assistant.focusInput(prefix),
+  showStudio: () => setStudioView("tracks"),
 });
 
 // ---------- Assistant: the global panel. It sees the whole studio and runs its actions.
@@ -1160,7 +1241,7 @@ const actions = {
   },
 };
 
-const assistant = createAssistant({
+var assistant = createAssistant({
   context: appContext,
   song: () => vibe.ir,
   catalog: () => vibe.catalog(),
@@ -1223,7 +1304,9 @@ async function openTrackLink(id) {
 async function applyUrl(u) {
   if (u.q !== state.query) { state.query = u.q; $("search").value = u.q; loadLibrary(); }
   vibe.applyUrl(u);
-  if (u.view === "piano") toggleRoll(true); else closeRoll();
+  if (u.mode !== "studio" && !u.view) setMode("vibe", { save: false, sync: false });
+  else if (u.view === "piano") toggleRoll(true);
+  else setStudioView(u.view === "cover" ? "cover" : "tracks");
   if (u.track) await openTrackLink(u.track).catch(() => {});
   else closeDrawer({ sync: false });
 }
@@ -1239,7 +1322,13 @@ window.addEventListener("popstate", () => {
   const initialUrl = readUrl();
   if (initialUrl.q) { state.query = initialUrl.q; $("search").value = initialUrl.q; }
   vibe.applyUrl(initialUrl);
+  const savedMode = (() => { try { return localStorage.getItem(LS.mode); } catch { return null; } })();
+  setMode(initialUrl.mode === "studio" || initialUrl.view ? "studio" : initialUrl.mode === "vibe" ? "vibe" : savedMode || "vibe", { save: false, sync: false });
   if (initialUrl.view === "piano") toggleRoll(true);
+  else if (initialUrl.view === "cover") setStudioView("cover");
+  // The General MIDI SoundFont loads in the background (IndexedDB-cached); until then every instrument is synthesized.
+  sound.loadSoundFont("/api/soundfont").then(() => vibe.refreshSoundFont()).catch(() => {});
+  vibe.refreshSoundFont();
   state.hydrating = false;
   syncUrl();
 

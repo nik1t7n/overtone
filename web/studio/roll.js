@@ -2,6 +2,7 @@
 // Sound comes from sound.js; the toolbar lives in the page.
 import { GRID, coverNotes, modelLength } from "./abc.js";
 import { sound } from "./sound.js";
+import { isInScale, snapToScale } from "./theory.js";
 
 const KEYS_W = 72;          // sticky keyboard strip, px
 const RULER_H = 26;         // sticky bar ruler, px
@@ -10,6 +11,7 @@ const ROW_H = 22;           // fixed clickable semitone height, px
 const MIN_BARS = 16;        // minimum scrollable workspace bars
 const BLACK = new Set([1, 3, 6, 8, 10]);
 const VOICE_VARS = ["--ink", "--voice-2", "--voice-3", "--voice-4"];
+const SCALE_LOCK_KEY = "studio.roll.scaleLock";
 
 // Standard DAW computer-keyboard mapping: one octave+ from A, black keys on the row above.
 const QWERTY = { KeyA: 0, KeyW: 1, KeyS: 2, KeyE: 3, KeyD: 4, KeyF: 5, KeyT: 6, KeyG: 7, KeyY: 8, KeyH: 9, KeyU: 10, KeyJ: 11, KeyK: 12, KeyO: 13, KeyL: 14 };
@@ -39,6 +41,9 @@ export class PianoRoll {
     this.pointerKey = null; // { pitch, release } while holding/glissando on left keys
     this.octave = 0; this.hover = null; this.drag = null; this.needsCenter = true;
     this.followPlayhead = true; this.programmaticScroll = false; this.lastScrollLeft = 0;
+    // Scale Lock: out-of-key rows dim and every placed or typed pitch snaps into the song's key.
+    this.scaleLock = (() => { try { return localStorage.getItem(SCALE_LOCK_KEY) !== "0"; } catch { return true; } })();
+    this.scaleKey = null;
 
     this.scroller.addEventListener("scroll", () => {
       const curLeft = this.scroller.scrollLeft;
@@ -56,6 +61,16 @@ export class PianoRoll {
   }
 
   get px() { return BASE_PX * this.zoom; }
+
+  // The key pitches lock to, or null when Scale Lock is off (the song's key, else the score's ABC key).
+  get lockKey() { return this.scaleLock ? this.scaleKey || this.model?.key || null : null; }
+  fitPitch(p) { const k = this.lockKey; return k ? snapToScale(p, k) : p; }
+  setScaleLock(on) {
+    this.scaleLock = Boolean(on);
+    try { localStorage.setItem(SCALE_LOCK_KEY, this.scaleLock ? "1" : "0"); } catch {}
+    this.draw();
+  }
+  setScaleKey(key) { this.scaleKey = key || null; this.draw(); }
 
   // Snap to 1/16 when zoomed comfortably, 1/8 when zoomed far out so clicks stay accurate.
   get snapGrid() { return this.px * GRID >= 10 ? GRID : GRID * 2; }
@@ -302,9 +317,12 @@ export class PianoRoll {
 
     // Pitch rows: black-key tint, hovered row, sounding row, and subtle horizontal lane lines.
     x.lineWidth = 1;
+    const lock = this.lockKey;
+    const outOfKey = lock ? new Set([...Array(12).keys()].filter((pc) => !isInScale(pc, lock))) : null;
     for (let p = pMin; p <= pMax; p++) {
       const y = this.yOf(p, g);
-      if (BLACK.has(p % 12)) { x.fillStyle = col.paper; x.fillRect(KEYS_W, y, w - KEYS_W, g.rowH); }
+      if (outOfKey ? outOfKey.has(p % 12) : BLACK.has(p % 12)) { x.fillStyle = col.paper; x.fillRect(KEYS_W, y, w - KEYS_W, g.rowH); }
+      if (outOfKey?.has(p % 12)) { x.fillStyle = col.fill; x.globalAlpha = 0.7; x.fillRect(KEYS_W, y, w - KEYS_W, g.rowH); x.globalAlpha = 1; }
       if (on.has(p)) { x.fillStyle = col.amberSoft; x.fillRect(KEYS_W, y, w - KEYS_W, g.rowH); }
       else if (hv && hv.pitch === p) { x.fillStyle = col.fill; x.fillRect(KEYS_W, y, w - KEYS_W, g.rowH); }
       const ly = Math.round(y + g.rowH) + 0.5;
@@ -513,6 +531,13 @@ export class PianoRoll {
         x.fillText(qwerty, 5, y + g.rowH / 2 + 0.5);
       }
     }
+    // Scale Lock: keys outside the song's key fade back so the playable ones stand out.
+    const lock = this.lockKey;
+    if (lock) {
+      x.fillStyle = col.surface; x.globalAlpha = 0.6;
+      for (let p = lo; p <= hi; p++) if (!isInScale(p, lock) && !on.has(p)) x.fillRect(0, this.yOf(p, g), KEYS_W, g.rowH);
+      x.globalAlpha = 1;
+    }
     x.strokeStyle = col.line; x.lineWidth = 1;
     x.beginPath(); x.moveTo(KEYS_W + 0.5, RULER_H); x.lineTo(KEYS_W + 0.5, h); x.stroke();
   }
@@ -637,7 +662,7 @@ export class PianoRoll {
         this.audition(h.note.pitch, Math.min(0.7, h.note.dur * spw));
       } else {
         const step = this.snapGrid;
-        const note = { pitch: a.pitch, start: Math.max(0, snapDown(a.time, step)), dur: this.lastDur };
+        const note = { pitch: this.fitPitch(a.pitch), start: Math.max(0, snapDown(a.time, step)), dur: this.lastDur };
         this.model.voices[this.activeVoice].notes.push(note);
         this.selected = note;
         // Start in "create" mode: clean click preserves lastDur; drag vertically moves pitch; drag horizontally resizes.
@@ -688,7 +713,7 @@ export class PianoRoll {
       const step = this.snapGrid;
       if (d.mode === "create") {
         const dx = Math.abs(e.clientX - d.startX);
-        const pitch = Math.max(21, Math.min(108, a.pitch));
+        const pitch = this.fitPitch(Math.max(21, Math.min(108, a.pitch)));
         if (pitch !== d.note.pitch && a.py >= RULER_H) {
           d.note.pitch = pitch;
           this.audition(pitch, 0.25);
@@ -700,7 +725,7 @@ export class PianoRoll {
         this.onCursor(`${noteName(d.note.pitch)} · Bar ${this.positionText(d.note.start)}`);
       } else if (d.mode === "move") {
         const start = Math.max(0, snap(d.start + a.time - d.t, step));
-        const pitch = Math.max(21, Math.min(108, d.pitch + a.pitch - d.p));
+        const pitch = this.fitPitch(Math.max(21, Math.min(108, d.pitch + a.pitch - d.p)));
         if (pitch !== d.note.pitch) this.audition(pitch, 0.25);
         if (start !== d.note.start || pitch !== d.note.pitch) d.moved = true;
         d.note.start = start; d.note.pitch = pitch;
@@ -760,7 +785,7 @@ export class PianoRoll {
     if (e.code in QWERTY) {
       e.preventDefault();
       if (e.repeat || this.held.has(e.code)) return true;
-      const pitch = 60 + 12 * this.octave + QWERTY[e.code];
+      const pitch = this.fitPitch(60 + 12 * this.octave + QWERTY[e.code]);
       sound.resume();
       this.held.set(e.code, sound.noteOn(pitch, 0, 0.78, this.instrumentForVoice(this.activeVoice)));
       this.heldPitch.set(e.code, pitch);
@@ -776,7 +801,11 @@ export class PianoRoll {
     const moves = { ArrowUp: [0, e.shiftKey ? 12 : 1], ArrowDown: [0, e.shiftKey ? -12 : -1], ArrowLeft: [-step, 0], ArrowRight: [step, 0] };
     const m = moves[e.key]; if (!m) return false;
     e.preventDefault(); this.remember();
-    n.start = Math.max(0, n.start + m[0]); n.pitch = Math.max(21, Math.min(108, n.pitch + m[1]));
+    n.start = Math.max(0, n.start + m[0]);
+    let pitch = Math.max(21, Math.min(108, n.pitch + m[1]));
+    // Locked: an arrow step goes to the next note of the key in that direction.
+    if (this.lockKey && Math.abs(m[1]) === 1) while (pitch > 21 && pitch < 108 && !isInScale(pitch, this.lockKey)) pitch += m[1];
+    n.pitch = pitch;
     if (m[1]) { this.expandRange(n.pitch); this.ensurePitchVisible(n.pitch); this.audition(n.pitch, 0.3); }
     this.changed();
     return true;

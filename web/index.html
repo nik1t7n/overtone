@@ -12,17 +12,26 @@
 <script type="module" src="/studio/app.js"></script>
 </head>
 <body>
-<div class="app">
+<div class="app is-vibe">
   <header class="topbar">
     <div class="top-left">
       <button class="icon-btn" type="button" id="sb-toggle" aria-label="Tracks" aria-keyshortcuts="Meta+B" aria-controls="sidebar" data-tip="Tracks  ⌘B"><svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><rect x="3.5" y="4" width="13" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 4v12" stroke="currentColor" stroke-width="1.5"/></svg></button>
       <span class="wordmark">Overtone</span>
+      <div class="seg seg-inline mode-seg" id="mode-seg" role="group" aria-label="Interface mode">
+        <button type="button" data-mode="vibe" aria-pressed="true">Vibe</button>
+        <button type="button" data-mode="studio" aria-pressed="false">Studio</button>
+      </div>
     </div>
     <div class="top-transport">
       <button class="btn transport" id="vb-play" type="button" data-tip="Play / Stop (Space)"><svg class="i-play" viewBox="0 0 20 20" width="14" height="14"><path d="M6 4.2v11.6L15.6 10 6 4.2Z" fill="currentColor"/></svg><svg class="i-stop" viewBox="0 0 20 20" width="14" height="14"><rect x="5" y="5" width="10" height="10" rx="1.5" fill="currentColor"/></svg><span>Play</span></button>
-      <div class="seg seg-inline view-switch" role="group" aria-label="Workspace view">
+      <div class="seg seg-inline view-switch studio-only" role="group" aria-label="Studio view">
         <button type="button" id="view-tracks" aria-pressed="true">Tracks</button>
         <button type="button" id="view-piano" aria-pressed="false">Piano</button>
+        <button type="button" id="view-cover" aria-pressed="false">Cover</button>
+      </div>
+      <div class="seg seg-inline ab-seg" id="ab-seg" role="group" aria-label="Compare versions" aria-keyshortcuts="Tab" data-tip="Compare  Tab" hidden>
+        <button type="button" data-take="before" aria-pressed="false">Before</button>
+        <button type="button" data-take="head" aria-pressed="true">v1</button>
       </div>
     </div>
     <div class="top-right">
@@ -53,6 +62,22 @@
   </aside>
 
   <main class="center">
+    <section class="vibe-view" id="vibe-view" aria-label="Vibe">
+      <div class="vv-inner">
+        <header class="vv-head">
+          <input class="vv-title" id="vv-title" type="text" maxlength="60" spellcheck="false" aria-label="Song title">
+          <button class="vv-meta" id="vv-meta" type="button" aria-label="Tempo and key"></button>
+          <span class="grow"></span>
+          <button class="btn vv-starters" id="vv-starters" type="button" aria-haspopup="menu">+ Starter</button>
+        </header>
+        <div class="vv-stage" id="vv-stage">
+          <svg class="vv-wave" id="vv-wave" role="img" aria-label="Energy wave"></svg>
+          <div class="vv-secs" id="vv-secs"></div>
+        </div>
+        <div class="vv-tiles" id="vv-tiles"></div>
+        <div class="vv-empty" id="vv-empty" hidden></div>
+      </div>
+    </section>
     <div class="vb-arrange" id="vb-arrange">
       <div class="vb-ruler" id="vb-ruler"></div>
       <div class="vb-lanes" id="vb-lanes"></div>
@@ -62,6 +87,7 @@
       <div class="roll-bar">
         <button class="btn patch-btn" type="button" id="inst-open"><span class="patch-name" id="inst-label">Grand Piano</span><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4.2 6.2 8 10l3.8-3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
         <button class="btn" type="button" id="sound-open" popovertarget="sound-pop">Tone</button>
+        <button class="btn scale-lock" type="button" id="roll-scale-lock" aria-pressed="true" data-tip="Only notes in the song's key">Scale Lock</button>
         <div class="voices" id="roll-voices"></div>
         <span class="grow"></span>
         <button class="btn" type="button" id="invent-open" popovertarget="invent-pop">Generate Melody</button>
@@ -75,19 +101,34 @@
       </div>
       <div class="roll-host" id="roll-host"></div>
     </section>
+    <section class="cover-panel" id="cover-panel" aria-label="Cover" hidden>
+      <div class="cp-inner" id="cp-inner">
+        <label class="vb-field cp-source"><span>Track</span><select id="cover-source"></select></label>
+        <p class="cp-none" id="cover-none" hidden></p>
+      </div>
+    </section>
+    <footer class="dsp-strip" id="dsp-strip" aria-label="Master bus">
+      <label class="dsp-k"><span>Warmth</span><input type="range" min="0" max="100" step="1" data-bus="warmth" aria-label="Warmth"></label>
+      <label class="dsp-k"><span>Space</span><input type="range" min="0" max="100" step="1" data-bus="space" aria-label="Space"></label>
+      <label class="dsp-k"><span>Glue</span><input type="range" min="0" max="100" step="1" data-bus="glue" aria-label="Glue"></label>
+      <label class="dsp-k"><span>Sidechain</span><input type="range" min="0" max="100" step="1" data-bus="sidechain" aria-label="Sidechain"></label>
+      <span class="grow"></span>
+      <span class="sf-dot" id="sf-dot" tabindex="0" role="status" data-state="synth" data-tip="Synth"></span>
+    </footer>
   </main>
 
-  <aside class="as-panel" id="as-panel" aria-label="Assistant">
+  <aside class="as-panel" id="as-panel" aria-label="Producer">
     <header class="as-head">
       <span class="as-tile" id="as-tile" aria-hidden="true"><i></i></span>
-      <span class="as-title">Assistant</span>
+      <span class="as-title">Producer</span>
       <span class="grow"></span>
       <button class="icon-btn" type="button" id="as-new" aria-label="New chat" data-tip="New chat"><svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><path d="M9.5 4.5H5.8A1.8 1.8 0 0 0 4 6.3v7.9A1.8 1.8 0 0 0 5.8 16h7.9a1.8 1.8 0 0 0 1.8-1.8v-3.7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="m8.5 11.5.4-2.2 6.3-6.3a1.3 1.3 0 0 1 1.8 1.8l-6.3 6.3-2.2.4Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg></button>
-      <button class="icon-btn" type="button" id="as-close" aria-label="Close assistant" aria-keyshortcuts="Meta+J" data-tip="Close  ⌘J"><svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><rect x="3.5" y="4" width="13" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 4v12" stroke="currentColor" stroke-width="1.5"/></svg></button>
+      <button class="icon-btn" type="button" id="as-close" aria-label="Close Producer" aria-keyshortcuts="Meta+J" data-tip="Close  ⌘J"><svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><rect x="3.5" y="4" width="13" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 4v12" stroke="currentColor" stroke-width="1.5"/></svg></button>
     </header>
     <div class="as-log" id="as-log" aria-live="polite"></div>
     <div class="as-compose">
       <div class="vb-rec" id="vb-rec" hidden></div>
+      <div class="as-chips" id="as-chips"></div>
       <div class="vb-input">
         <textarea id="as-input" rows="1" spellcheck="false" placeholder="Ask anything or describe a vibe..."></textarea>
         <button class="vb-mic" type="button" id="vb-mic" aria-label="Hum a melody" data-tip="Hum a melody"><svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><rect x="7.25" y="2.75" width="5.5" height="9.5" rx="2.75" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M4.75 9.5a5.25 5.25 0 0 0 10.5 0M10 14.75v2.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
@@ -97,8 +138,8 @@
     </div>
   </aside>
 
-  <nav class="as-rail" aria-label="Assistant">
-    <button class="as-rail-tile" type="button" id="as-rail-tile" aria-label="Assistant" aria-keyshortcuts="Meta+J" data-tip="Assistant  ⌘J"><span class="as-tile"><i></i></span></button>
+  <nav class="as-rail" aria-label="Producer">
+    <button class="as-rail-tile" type="button" id="as-rail-tile" aria-label="Producer" aria-keyshortcuts="Meta+J" data-tip="Producer  ⌘J"><span class="as-tile"><i></i></span></button>
     <button class="icon-btn" type="button" id="as-rail-new" aria-label="New chat" data-tip="New chat"><svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><path d="M9.5 4.5H5.8A1.8 1.8 0 0 0 4 6.3v7.9A1.8 1.8 0 0 0 5.8 16h7.9a1.8 1.8 0 0 0 1.8-1.8v-3.7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="m8.5 11.5.4-2.2 6.3-6.3a1.3 1.3 0 0 1 1.8 1.8l-6.3 6.3-2.2.4Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg></button>
   </nav>
 

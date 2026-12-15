@@ -2,8 +2,12 @@
 """Overtone studio server (pure Python standard library).
 
 - Serves the web studio from web/ at '/', '/studio/*' and '/fonts/*' with ETag/304 validation.
-- POST /api/vibe/chat streams the AI Producer as SSE: `status`, `delta` text, `patch` and `actions` (parsed fenced
-  blocks), `error`, `done`. The LLM is any provider server/llm.py supports.
+- POST /api/vibe/chat streams the AI Producer as SSE: `status`, `trace` (skills loaded, critic score, result),
+  `delta` text, `patch` and `actions` (parsed fenced blocks), `error`, `done`. The LLM is any provider
+  server/llm.py supports. Before the prompt is built, matching skills/*/SKILL.md playbooks are picked
+  (server/skills.py) and the song is audited (server/critic.py); both go into the prompt only when they apply.
+- GET /api/skills lists the installed skills. GET|HEAD /api/soundfont serves the General MIDI SoundFont
+  (OVERTONE_SOUNDFONT, else the first .sf2/.sf3 in data/soundfonts/; `make soundfont` downloads one).
 - Everything else goes to an optional audio backend: the Overtone sidecar (OVERTONE_SIDECAR_URL, which fronts ACE
   Music with stems, Lego, Repaint and Cover) or ACE Music directly (OVERTONE_ACEMUSIC_URL). PCM comes from the
   sidecar as Opus (11-16x smaller), is decoded back to exact float32 48 kHz stereo with ffmpeg, and is cached in
@@ -29,18 +33,23 @@ import time
 import urllib.parse
 
 try:
-    from . import envfile, llm, prompt
+    from . import critic, envfile, llm, prompt, skills
 except ImportError:  # run as a script: python3 server/studio_server.py
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import critic
     import envfile
     import llm
     import prompt
+    import skills
 
 MAX_PCM_CACHE_BYTES = 128 * 1024 * 1024
 MAX_ASSET_CACHE_BYTES = 256 * 1024 * 1024  # covers, examples, scores and Demucs stems (~1.7 MB each)
 UPSTREAM_TIMEOUT_S = 300
 DOWN_RETRY_S = 10  # after a failed connect, answer standalone for this long before trying the backend again
 UI_PREFIXES = ("/studio/", "/fonts/")
+SOUNDFONT_DIR = os.path.join(envfile.REPO_ROOT, "data", "soundfonts")
+SOUNDFONT_EXTS = (".sf2", ".sf3")
+SOUNDFONT_CACHE = "public, max-age=604800"
 STATIC_TYPES = {
     ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
     ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
@@ -142,23 +151,44 @@ class Upstream:
             return resp.status, None
 
 
+def find_soundfont(env=None):
+    """The SoundFont to serve: OVERTONE_SOUNDFONT when it is a file, else the first .sf2/.sf3 in data/soundfonts/."""
+    env = os.environ if env is None else env
+    path = env.get("OVERTONE_SOUNDFONT")
+    if path:
+        return path if os.path.isfile(path) else None
+    try:
+        names = sorted(n for n in os.listdir(SOUNDFONT_DIR) if n.lower().endswith(SOUNDFONT_EXTS))
+    except OSError:
+        return None
+    return next((os.path.join(SOUNDFONT_DIR, n) for n in names if os.path.isfile(os.path.join(SOUNDFONT_DIR, n))),
+                None)
+
+
+def soundfont_info():
+    path = find_soundfont()
+    if not path:
+        return {"ready": False, "name": None, "bytes": 0}
+    return {"ready": True, "name": os.path.basename(path), "bytes": os.path.getsize(path)}
+
+
 def capabilities(settings):
     """What the studio can do right now; standalone when no backend answers."""
-    info = llm.provider_info()
+    local = {"llm": llm.provider_info(), "soundfont": soundfont_info()}
     up = settings.upstream
     if up is None:
-        return {**STANDALONE_CAPABILITIES, "llm": info, "mode": "standalone"}
+        return {**STANDALONE_CAPABILITIES, **local, "mode": "standalone"}
     try:
         status, caps = up.get_json("/api/vibe/capabilities")
         if status == 200 and isinstance(caps, dict):
-            return {**STANDALONE_CAPABILITIES, **caps, "acemusic": bool(caps.get("acemusic", True)), "llm": info,
+            return {**STANDALONE_CAPABILITIES, **caps, "acemusic": bool(caps.get("acemusic", True)), **local,
                     "mode": "sidecar"}
         status, _ = up.get_json("/api/info")  # ACE Music without the sidecar: generation only
         if status == 200:
-            return {**STANDALONE_CAPABILITIES, "acemusic": True, "llm": info, "mode": "acemusic"}
+            return {**STANDALONE_CAPABILITIES, "acemusic": True, **local, "mode": "acemusic"}
     except (OSError, http.client.HTTPException):
         pass
-    return {**STANDALONE_CAPABILITIES, "llm": info, "mode": "standalone"}
+    return {**STANDALONE_CAPABILITIES, **local, "mode": "standalone"}
 
 
 # ---------------------------------------------------------------- caches and audio helpers
@@ -286,6 +316,34 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
         ctype = STATIC_TYPES.get(ext) or mimetypes.guess_type(full)[0] or "application/octet-stream"
         self._send_bytes(200, data, ctype, [("ETag", etag), ("Cache-Control", cache_ctrl)])
 
+    # ------------------------------------------------------------ SoundFont
+    def _serve_soundfont(self):
+        path = find_soundfont()
+        if not path:
+            self._send_json(404, {"error": "no SoundFont installed", "hint": "run make soundfont"})
+            return
+        st = os.stat(path)
+        etag = f'"sf-{st.st_mtime_ns:x}-{st.st_size:x}"'
+        common = [("ETag", etag), ("Cache-Control", SOUNDFONT_CACHE)]
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            for k, v in common:
+                self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        for k, v in common:
+            self.send_header(k, v)
+        self.send_header("Content-Disposition", f'inline; filename="{os.path.basename(path)}"')
+        self.send_header("Content-Length", str(st.st_size))
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(path, "rb") as f:  # about 30 MB: streamed, never held in memory
+            shutil.copyfileobj(f, self.wfile, 1 << 20)
+
     # ------------------------------------------------------------ cached upstream assets
     def _is_pcm(self):
         return "/pcm?" in self.path or self.path.endswith("/pcm")
@@ -376,6 +434,12 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
                     return
                 if path == "/api/vibe/capabilities":
                     self._send_json(200, capabilities(self.settings))
+                    return
+                if path == "/api/skills":
+                    self._send_json(200, {"skills": skills.list_skills_meta()})
+                    return
+                if path == "/api/soundfont":
+                    self._serve_soundfont()
                     return
                 if path in STANDALONE_REPLIES and self._standalone():
                     self._send_json(200, STANDALONE_REPLIES[path])
@@ -541,7 +605,15 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"error": f"bad request: {e}"})
             return
         messages = req.get("messages") if isinstance(req.get("messages"), list) else []
-        user_prompt = prompt.build_prompt(messages, req.get("songIr"), req.get("catalog"), req.get("context"))
+        song = req.get("songIr")
+        users = [m for m in messages if isinstance(m, dict) and m.get("role") != "assistant"]
+        last = str(users[-1].get("content") or "") if users else ""
+        t_prep = time.perf_counter()
+        active = skills.select_skills(last, song, users[:-1])
+        review = critic.critique_song_ir(song) if isinstance(song, dict) and song.get("layers") else None
+        user_prompt = prompt.build_prompt(messages, song, req.get("catalog"), req.get("context"),
+                                          skills=active, critic=review)
+        prep_ms = round((time.perf_counter() - t_prep) * 1000, 1)
         info = llm.provider_info()
 
         self.send_response(200)
@@ -559,6 +631,14 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
         stream = llm.stream_chat(prompt.PRODUCER_PROMPT, user_prompt)
         try:
             self._sse("status", {"state": "thinking", "provider": info["provider"], "model": info["model"]})
+            for sk in active:
+                self._sse("trace", {"step": f"Loaded skill: {sk['name']}", "kind": "skill", "name": sk["name"],
+                                    "matched": sk["matched"]})
+            if review is not None:
+                self._sse("trace", {"step": f"Critic: {review['summary']}", "kind": "critic", "score": review["score"],
+                                    "ok": review["ok"], "issues": [i["kind"] for i in review["issues"]]})
+            self._sse("trace", {"step": f"Prompt ready in {prep_ms} ms · {len(user_prompt) // 1000}k chars",
+                                "kind": "prompt", "chars": len(user_prompt), "ms": prep_ms})
             try:
                 for chunk in stream:
                     self._sse("delta", {"text": chunk})
@@ -569,8 +649,13 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
                 self._sse("error", {"message": str(e)})
             if not failed and blocks.unclosed():
                 self._sse("error", {"message": "an action block was not closed"})
-            self._sse("done", {"ok": not failed, "seconds": round(time.time() - t0, 2), "patches": blocks.emitted,
-                               "provider": info["provider"], "model": info["model"]})
+            seconds = round(time.time() - t0, 2)
+            self._sse("trace", {"step": f"Producer {'replied' if not failed else 'stopped'} in {seconds}s · "
+                                        f"{blocks.emitted} block{'s' if blocks.emitted != 1 else ''}",
+                                "kind": "result", "ok": not failed, "blocks": blocks.emitted})
+            self._sse("done", {"ok": not failed, "seconds": seconds, "patches": blocks.emitted,
+                               "provider": info["provider"], "model": info["model"],
+                               "skills": [sk["name"] for sk in active], "critic": review["score"] if review else None})
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):

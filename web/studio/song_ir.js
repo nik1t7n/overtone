@@ -5,8 +5,12 @@
 import { toABC } from "./abc.js";
 import { INSTRUMENT_MAP, normalizeInstrument } from "./sound.js";
 import { DRUM_KIT_MAP, DRUM_VOICES } from "./drums.js";
+import { normalizeBus, normalizeFx } from "./dsp.js";
+import { buildChordProgression, buildBassline, buildDrumGroove, humanizeLayerNotes, VOICINGS, BASS_STYLES, DRUM_STYLES } from "./theory.js";
+export { critiqueSong } from "./critic.js";
 
 export const STORAGE_KEY = "studio.vibe.v1";
+export const DEFAULT_ENERGY = 70;
 const DRUM_SET = new Set(DRUM_VOICES);
 const MAX_COMMITS = 80;
 
@@ -84,6 +88,7 @@ function cleanLayer(raw, index = 0) {
       sessionId: str(l.sessionId).slice(0, 64), duration: clamp(num(l.duration, 0), 0, 3600),
       peakDb: num(l.peakDb, null), rmsDb: num(l.rmsDb, null), notes: [], drumHits: [],
       kind, offsetSec: clamp(num(l.offsetSec, 0), 0, 3600), jobId: str(l.jobId).slice(0, 64), flacUrl: str(l.flacUrl).slice(0, 200), region,
+      fx: normalizeFx(l.fx),
     };
   }
   return {
@@ -94,9 +99,11 @@ function cleanLayer(raw, index = 0) {
     drumKit: drums ? (DRUM_KIT_MAP[l.drumKit] ? l.drumKit : "lofi") : null,
     locked: Boolean(l.locked), muted: Boolean(l.muted), solo: Boolean(l.solo),
     volume: clamp(num(l.volume, 0.8), 0, 1),
-    swing: clamp(num(l.swing, 0), 0, 1),
+    swing: clamp(num(l.swing, num(l.groove?.swing, 0) > 1 ? num(l.groove?.swing, 0) / 100 : num(l.groove?.swing, 0)), 0, 1),
     promptPhrase: str(l.promptPhrase).slice(0, 200),
     sourceMode: l.sourceMode === "stem" ? "stem" : "draft",
+    fx: normalizeFx(l.fx),
+    groove: cleanGroove(l.groove, l.swing),
     stemUrl: l.sourceMode === "stem" ? str(l.stemUrl) : "",
     notes: drums ? [] : (Array.isArray(l.notes) ? l.notes.map(cleanNote).filter(Boolean) : []),
     drumHits: drums ? (Array.isArray(l.drumHits) ? l.drumHits.map(cleanHit).filter(Boolean) : []) : [],
@@ -111,9 +118,17 @@ function cleanSections(list) {
     let id = slug(s.id) || slug(s.name) || `s${i + 1}`;
     while (seen.has(id)) id += "-2";
     seen.add(id);
-    out.push({ id, name: str(s.name, id).slice(0, 24) || id, bars: clamp(Math.round(num(s.bars, 4)), 1, 256) });
+    out.push({ id, name: str(s.name, id).slice(0, 24) || id, bars: clamp(Math.round(num(s.bars, 4)), 1, 256), energy: clamp(Math.round(num(s.energy, DEFAULT_ENERGY)), 0, 100) });
   }
-  return out.length ? out : [{ id: "loop", name: "Loop", bars: 8 }];
+  return out.length ? out : [{ id: "loop", name: "Loop", bars: 8, energy: DEFAULT_ENERGY }];
+}
+
+// A layer's groove: swing 0..1 (the same value as layer.swing, which playback applies), strum and humanize in ms.
+function cleanGroove(raw, layerSwing) {
+  const g = raw && typeof raw === "object" ? raw : {};
+  let sw = num(layerSwing, num(g.swing, 0));
+  if (sw > 1) sw /= 100;
+  return { swing: clamp(sw, 0, 1), strumMs: clamp(num(g.strumMs, 0), 0, 120), humanizeMs: clamp(num(g.humanizeMs, 0), 0, 60) };
 }
 
 // A well-formed IR from anything (old saves, model output). Never throws.
@@ -138,6 +153,7 @@ export function normalize(raw) {
     layers,
     stemSet: cleanStemSet(ir.stemSet),
     mixSource: ["draft", "stem"].includes(ir.mixSource) ? ir.mixSource : "all",
+    bus: normalizeBus(ir.bus),
   };
 }
 
@@ -298,6 +314,11 @@ function lockedContentIn(ir, sp) {
   return ir.layers.filter((l) => l.locked && !isStem(l) && (isDrumLayer(l) ? l.drumHits.some((h) => hitIn(h, sp)) : l.notes.some((n) => noteIn(n, sp))));
 }
 
+// Default sound for a generated part when the op names none.
+const VOICING_INSTRUMENT = { piano: "piano", felt: "felt", guitar_strum: "pluck", arpeggio: "harp", pad: "juno", power_chords: "rock_guitar", staccato_funk: "eguitar" };
+const BASS_INSTRUMENT = { root: "rockbass", eighth_rock: "rockbass", walking: "funkbass", house: "synthbass", sub_duck: "sub808", post_punk: "rockbass" };
+const STYLE_KIT = { jrock: "rock", post_punk: "rock", stadium_90s: "rock", lofi: "lofi", house: "house", trap: "trap808", metal: "metal", pop: "rock" };
+
 // Apply a song-patch. Returns { ir, applied, skipped, badges, message }. The input IR is not mutated.
 export function applyPatch(input, patch) {
   let ir = normalize(clone(input));
@@ -323,6 +344,24 @@ export function applyPatch(input, patch) {
     return guard(l, op) ? [l] : [];
   };
   const uniqueId = (base) => { let id = slug(base) || "layer"; while (ir.layers.some((l) => l.id === id)) id = `${id}-2`.slice(-40); return id; };
+  // Where a generator writes: the named layer (undefined when it does not exist yet, null when locked).
+  const generatorTarget = (op, kind) => {
+    const l = op.layerId != null && op.layerId !== "" ? find(op.layerId) : undefined;
+    if (!l) return undefined;
+    if (isStem(l)) throw new Error("studio audio has no notes");
+    if ((kind === "drums") !== isDrumLayer(l)) throw new Error(kind === "drums" ? "not a drum layer" : "drum layer has no pitches");
+    return guard(l, op) ? l : null;
+  };
+  // A new layer for a generated part, with an instrument (or kit) that suits the voicing or style.
+  const addGeneratedLayer = (op, kind, style) => {
+    const role = kind === "drums" ? "drums" : kind === "bass" ? "bass" : "chords";
+    const raw = kind === "drums"
+      ? { role, instrument: "drums", drumKit: DRUM_KIT_MAP[op.drumKit] ? op.drumKit : STYLE_KIT[style] }
+      : { role, instrument: op.instrument ? normalizeInstrument(op.instrument) : (kind === "bass" ? BASS_INSTRUMENT : VOICING_INSTRUMENT)[style] };
+    const layer = cleanLayer({ ...raw, id: uniqueId(op.layerId || op.name || role), name: op.name, volume: op.volume }, ir.layers.length);
+    ir.layers.push(layer);
+    return layer;
+  };
 
   for (const op of ops) {
     if (!op || typeof op !== "object") continue;
@@ -582,7 +621,7 @@ export function applyPatch(input, patch) {
         }
         case "edit_sections": {
           const spans = sectionSpans(ir);
-          const plan = spans.map((s) => ({ section: { id: s.id, name: s.name, bars: s.bars }, src: s }));
+          const plan = spans.map((s) => ({ section: { id: s.id, name: s.name, bars: s.bars, energy: s.energy }, src: s }));
           const action = str(op.action).toLowerCase();
           const sec = action === "insert" ? null : findSection(ir, op.sectionId);
           if (action !== "insert" && !sec) throw new Error("no such section");
@@ -593,7 +632,7 @@ export function applyPatch(input, patch) {
             let id = slug(op.sectionId) || slug(name) || "section";
             while (plan.some((e) => e.section.id === id)) id = `${id}-2`;
             const at = clamp(Math.round(num(op.index, plan.length)), 0, plan.length);
-            plan.splice(at, 0, { section: { id, name, bars: clamp(Math.round(num(op.bars, 4)), 1, 256) }, src: null });
+            plan.splice(at, 0, { section: { id, name, bars: clamp(Math.round(num(op.bars, 4)), 1, 256), energy: clamp(Math.round(num(op.energy, DEFAULT_ENERGY)), 0, 100) }, src: null });
             remapSections(ir, plan);
             badges.push({ kind: "meta", text: `Inserted ${name}` });
           } else if (action === "delete") {
@@ -623,6 +662,98 @@ export function applyPatch(input, patch) {
             ir.sections[idx] = { ...ir.sections[idx], name };
             badges.push({ kind: "meta", text: `${sec.name} renamed ${name}` });
           } else throw new Error("action must be insert, delete, move, resize or rename");
+          applied.push(op); break;
+        }
+        case "set_section_energy": {
+          const sec = findSection(ir, op.sectionId);
+          if (!sec) throw new Error("no such section");
+          const energy = num(op.energy, NaN);
+          if (!Number.isFinite(energy)) throw new Error("energy must be a number 0..100");
+          const e = clamp(Math.round(energy), 0, 100), old = sec.energy;
+          ir.sections = ir.sections.map((s) => (s.id === sec.id ? { ...s, energy: e } : s));
+          if (op.scaleVelocity === true && e !== old) {
+            // Gentle: +30 energy is about +15% velocity, so dynamics move without flattening into 127.
+            const f = 1 + (e - old) / 200;
+            for (const l of targets({ op: op.op })) {
+              if (isDrumLayer(l)) l.drumHits = l.drumHits.map((h) => (hitIn(h, sec) ? { ...h, vel: clamp(Math.round(h.vel * f), 1, 127) } : h));
+              else l.notes = l.notes.map((n) => (noteIn(n, sec) ? { ...n, vel: clamp(Math.round(n.vel * f), 1, 127) } : n));
+            }
+          }
+          badges.push({ kind: "meta", text: `${sec.name} energy ${e}` });
+          applied.push(op); break;
+        }
+        case "set_bus": {
+          const picked = {};
+          for (const k of ["warmth", "space", "glue", "sidechain"]) if (op[k] !== undefined) picked[k] = op[k];
+          if (!Object.keys(picked).length) throw new Error("give warmth, space, glue or sidechain (0..100)");
+          ir.bus = normalizeBus({ ...ir.bus, ...picked });
+          badges.push({ kind: "meta", text: `Bus ${Object.keys(picked).map((k) => `${k} ${ir.bus[k]}`).join(", ")}` });
+          applied.push(op); break;
+        }
+        case "set_layer_fx": {
+          const layer = find(op.layerId);
+          if (!layer) throw new Error("no such layer");
+          if (!guard(layer, op)) break;
+          const picked = {};
+          for (const k of ["pan", "reverb", "drive", "chorus"]) if (op[k] !== undefined) picked[k] = op[k];
+          if (!Object.keys(picked).length) throw new Error("give pan, reverb, drive or chorus");
+          layer.fx = normalizeFx({ ...layer.fx, ...picked });
+          badges.push({ kind: "edit", text: `${layer.name} · fx`, layerId: layer.id });
+          applied.push(op); break;
+        }
+        case "apply_groove": {
+          const sp = opSpan(ir, op);
+          const list = targets(op);
+          for (const l of list) {
+            const g = cleanGroove({ ...l.groove, ...Object.fromEntries(["strumMs", "humanizeMs"].filter((k) => op[k] !== undefined).map((k) => [k, op[k]])) }, op.swing !== undefined ? op.swing : l.swing);
+            l.groove = g; l.swing = g.swing;
+            // Swing stays a playback setting (layer.swing); strum and humanize are written into the notes.
+            if (!isDrumLayer(l) && (g.strumMs || g.humanizeMs)) {
+              const inside = l.notes.filter((n) => noteIn(n, sp));
+              const moved = humanizeLayerNotes(inside, { swing: 0, strumMs: g.strumMs, humanizeMs: g.humanizeMs, bpm: ir.bpm, seed: `${l.id}:${sp.start}` })
+                .map((n) => ({ ...n, start: clamp(n.start, sp.start, Math.max(sp.start, sp.end - 1 / 64)) }));
+              l.notes = [...l.notes.filter((n) => !noteIn(n, sp)), ...moved].sort(byStart);
+            }
+            badges.push({ kind: "edit", text: `${l.name} · groove${sp.name ? ` ${sp.name}` : ""}`, layerId: l.id });
+          }
+          if (list.length) applied.push(op); break;
+        }
+        case "apply_chord_progression":
+        case "generate_bassline":
+        case "generate_drum_groove": {
+          const kind = op.op === "apply_chord_progression" ? "chords" : op.op === "generate_bassline" ? "bass" : "drums";
+          const style = kind === "chords" ? str(op.voicing, "piano") : str(op.style, kind === "bass" ? "root" : "pop");
+          const allowed = kind === "chords" ? VOICINGS : kind === "bass" ? BASS_STYLES : DRUM_STYLES;
+          if (!allowed.includes(style)) throw new Error(`${kind === "chords" ? "voicing" : "style"} must be one of ${allowed.join(", ")}`);
+          if (kind !== "drums" && !(typeof op.chords === "string" ? op.chords.trim() : Array.isArray(op.chords) && op.chords.length)) throw new Error("chords are required");
+          const sp = opSpan(ir, op);
+          const target = generatorTarget(op, kind);
+          if (target === null) break;
+          const seed = target?.id || slug(op.layerId) || kind;
+          const bpb = meterBeats(ir.meter), spans = sectionSpans(ir);
+          const parts = spans.map((s) => ({ ...s, start: Math.max(s.start, sp.start), end: Math.min(s.end, sp.end), full: s.end }))
+            .filter((s) => s.end > s.start + EPS);
+          const energyOf = (s) => clamp(num(op.energy, s.energy), 0, 100);
+          if (kind === "drums") {
+            // A fill closes every section that is generated to its end, except the song's last one, unless `fill` says.
+            const hits = parts.flatMap((s) => {
+              const reachesEnd = s.end >= s.full - EPS, isLast = s.full >= totalBeats(ir) - EPS;
+              const fill = !reachesEnd ? false : op.fill === undefined ? !isLast : op.fill;
+              return buildDrumGroove({ spanStartStep: Math.round(s.start * 4), spanSteps: Math.round((s.end - s.start) * 4), style, energy: energyOf(s), fill, stepsPerBar: stepsPerBar(ir), seed });
+            });
+            const layer = target || addGeneratedLayer(op, kind, style);
+            layer.drumHits = dedupeHits([...layer.drumHits.filter((h) => !hitIn(h, sp)), ...hits]);
+          } else {
+            const notes = parts.flatMap((s) => (kind === "chords"
+              ? buildChordProgression({ chords: op.chords, spanStart: s.start, spanBeats: s.end - s.start, voicing: style, octave: num(op.octave, 4), energy: energyOf(s), meterBeats: bpb, key: ir.key })
+              : buildBassline({ chords: op.chords, spanStart: s.start, spanBeats: s.end - s.start, style, energy: energyOf(s), meterBeats: bpb, key: ir.key })));
+            if (!notes.length) throw new Error("no readable chords");
+            const layer = target || addGeneratedLayer(op, kind, style);
+            layer.notes = [...layer.notes.filter((n) => !noteIn(n, sp)), ...notes.map(cleanNote).filter(Boolean)].sort(byStart);
+          }
+          const layer = target || ir.layers[ir.layers.length - 1];
+          const label = kind === "chords" ? style.replace(/_/g, " ") : `${style.replace(/_/g, " ")} ${kind === "bass" ? "bass" : "groove"}`;
+          badges.push({ kind: target ? "edit" : "add", text: `${layer.name} · ${label}${sp.name ? ` ${sp.name}` : ""}`, layerId: layer.id });
           applied.push(op); break;
         }
         case "commit_note":

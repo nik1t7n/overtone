@@ -14,6 +14,7 @@ import {
   scoreToLayerNotes, richestVoice, partSections, totalBars,
 } from "./song_ir.js";
 import { KEY_NAMES } from "./presets.js";
+import { STARTERS, buildStarter } from "./starters.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -24,6 +25,8 @@ const ICON = {
   play: '<svg class="i-play" viewBox="0 0 20 20" width="14" height="14"><path d="M6 4.2v11.6L15.6 10 6 4.2Z" fill="currentColor"/></svg>',
   stop: '<svg class="i-stop" viewBox="0 0 20 20" width="14" height="14"><rect x="5" y="5" width="10" height="10" rx="1.5" fill="currentColor"/></svg>',
   lock: '<svg viewBox="0 0 16 16" width="12" height="12"><rect x="3.5" y="7" width="9" height="6.5" rx="1.2" fill="currentColor"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+  lockOn: '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.6" fill="currentColor"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  lockOff: '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 4.6-1.3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
   notes: '<svg viewBox="0 0 20 20" width="14" height="14"><path d="M8 14.5V4.8l8-1.6v9.4" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="6" cy="14.6" r="2" fill="currentColor"/><circle cx="14" cy="12.6" r="2" fill="currentColor"/></svg>',
   more: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="3.5" cy="8" r="1.3" fill="currentColor"/><circle cx="8" cy="8" r="1.3" fill="currentColor"/><circle cx="12.5" cy="8" r="1.3" fill="currentColor"/></svg>',
   chev: '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4.2 6.2 8 10l3.8-3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -79,13 +82,22 @@ class MixEngine {
       live.add(l.id);
       let ch = this.channels.get(l.id);
       const drum = isDrums(l), stem = isStem(l);
-      if (ch && (ch.drum !== drum || ch.stem !== stem || (drum && ch.kit !== l.drumKit))) { this.dropChannel(ch); ch = null; }
+      if (ch && (ch.drum !== drum || ch.stem !== stem || (drum && ch.kit !== l.drumKit) || (ch.strip && ch.instrument !== l.instrument))) { this.dropChannel(ch); ch = null; }
       if (!ch) {
         if (drum) { const dc = this.drums.channel(l.drumKit, 0); ch = { drum: true, stem: false, kit: l.drumKit, dc, gain: dc.input }; }
-        else { const g = ctx.createGain(); g.gain.value = 0; g.connect(stem ? sound.comp : sound.bus); ch = { drum: false, stem, gain: g }; }
+        else if (stem) { const g = ctx.createGain(); g.gain.value = 0; g.connect(sound.comp); ch = { drum: false, stem, gain: g }; }
+        else {
+          // Note layers play through their own mix strip (pan, drive, chorus, reverb send) into the master bus;
+          // bass and pad instruments enter its sidechain sub-bus, so the kick ducks them.
+          const g = ctx.createGain(); g.gain.value = 0;
+          const strip = sound.layerChannel(l.instrument, l.fx);
+          g.connect(strip.input);
+          ch = { drum: false, stem: false, gain: g, strip };
+        }
         this.channels.set(l.id, ch);
       }
       ch.instrument = l.instrument;
+      ch.strip?.setFx(l.fx);
       const target = this.audible(l) ? l.volume * (drum ? 1 : 1.1) : 0;
       ch.gain.gain.setTargetAtTime(target, ctx.currentTime, 0.015);
     }
@@ -95,7 +107,7 @@ class MixEngine {
   dropChannel(ch) {
     const t = this.ctx.currentTime;
     ch.gain.gain.setTargetAtTime(0, t, 0.01);
-    setTimeout(() => { if (ch.drum) this.drums.disconnect(ch.dc); else { try { ch.gain.disconnect(); } catch {} } }, 120);
+    setTimeout(() => { if (ch.drum) this.drums.disconnect(ch.dc); else { try { ch.gain.disconnect(); } catch {} ch.strip?.disconnect(); } }, 120);
   }
 
   play(fromBeat = this.pos) {
@@ -221,17 +233,24 @@ export function createVibe(hooks) {
   let loopId = null;
   const engine = new MixEngine((beat) => drawPlayhead(beat));
   engine.setSong(ir);
+  // A/B: while comparing, `ir` is the version before this one and `ab.head` the real song. Playback never stops;
+  // any edit returns to the head first, so nothing is ever written on top of the old version.
+  let ab = null;
+  let energyLive = null;  // { id, energy } while an Energy Curve handle is dragged
+  let busLive = null;     // the master bus while a DSP slider is dragged
 
   const root = document.querySelector('.view[data-view="vibe"]');
   const lanes = $("vb-lanes"), ruler = $("vb-ruler"), playhead = $("vb-playhead");
 
   // ---------- state changes
   function setWorking(next, { commit = null, quiet = false } = {}) {
+    ab = null;
     ir = normalize(next);
     let c = null;
     if (commit) c = history.commit(ir, commit);
     else { history.working = ir; history.save(); }
     engine.setSong(ir);
+    sound.setBus(ir.bus);
     if (loopId && !sectionSpans(ir).some((x) => x.id === loopId)) loopId = null;
     applyLoop();
     if (!quiet) render();
@@ -240,7 +259,32 @@ export function createVibe(hooks) {
     return c;
   }
 
+  // Back from the Before preview to the song itself (before any edit reads `ir`). True when it was comparing.
+  function leaveAb() {
+    if (!ab) return false;
+    ir = ab.head; ab = null;
+    engine.setSong(ir); sound.setBus(ir.bus); applyLoop();
+    return true;
+  }
+  const beforeCommit = () => { const c = history.commitOf(history.version); return c?.parent ? history.commitOf(c.parent) : null; };
+  // Flip between the version before and this one without touching the transport: the scheduler reads the new song
+  // on its next tick, the bus follows, the views redraw.
+  function toggleAb(side = null) {
+    const want = side || (ab ? "head" : "before");
+    if (want === "before") {
+      const p = ab ? null : beforeCommit();
+      if (!p) return false;
+      ab = { head: ir, v: p.v };
+      ir = normalize(structuredClone(p.ir));
+    } else if (!ab) return false;
+    else { ir = ab.head; ab = null; }
+    engine.setSong(ir); sound.setBus(ir.bus); applyLoop();
+    render();
+    return true;
+  }
+
   function editLayer(id, fn, commitMessage = null) {
+    leaveAb();
     const next = structuredClone(ir);
     const l = next.layers.find((x) => x.id === id); if (!l) return;
     fn(l, next);
@@ -248,7 +292,10 @@ export function createVibe(hooks) {
   }
 
   // ---------- render
-  function render() { renderTransport(); renderRuler(); renderLanes(); drawPlayhead(engine.pos); }
+  function render() {
+    if (!busLive) sound.setBus(ir.bus);
+    renderTransport(); renderRuler(); renderLanes(); renderVibe(); renderAb(); renderDsp(); drawPlayhead(engine.pos);
+  }
 
   function renderTransport() {
     $("vb-bpm").value = String(ir.bpm);
@@ -309,7 +356,7 @@ export function createVibe(hooks) {
       section("What plays");
       const seg = el("div", "seg seg-inline vb-source");
       for (const [v, label] of [["draft", "Draft"], ["stem", "Studio"], ["all", "All"]]) {
-        const b = btn("", label, () => { setWorking({ ...ir, mixSource: v }, { quiet: true }); render(); for (const x of seg.children) x.setAttribute("aria-pressed", String(x === b)); });
+        const b = btn("", label, () => { leaveAb(); setWorking({ ...ir, mixSource: v }, { quiet: true }); render(); for (const x of seg.children) x.setAttribute("aria-pressed", String(x === b)); });
         b.setAttribute("aria-pressed", String(ir.mixSource === v)); seg.append(b);
       }
       verBody.append(seg);
@@ -330,6 +377,7 @@ export function createVibe(hooks) {
   function forkBranch() { const name = history.fork(); history.save(); render(); hooks.syncUrl(); hooks.toast(`${name.replace("fork-", "Fork ")} ready - changes now land here`); return name; }
   // Start by hand: the first unlocked melodic layer, or a new empty Piano layer, opens in the Piano Roll.
   function drawNotes() {
+    leaveAb();
     let l = ir.layers.find((x) => !isStem(x) && !isDrums(x) && !x.locked);
     if (!l) {
       const next = structuredClone(ir);
@@ -344,6 +392,7 @@ export function createVibe(hooks) {
 
   // A clean canvas: a new branch when there is work to keep, otherwise a reset.
   function startCanvas(title) {
+    leaveAb();
     engine.stop(); engine.pos = 0; loopId = null; engine.loop = null;
     if (ir.layers.length) history.newBranch(String(title || "New idea").slice(0, 28));
     else history.reset();
@@ -351,6 +400,7 @@ export function createVibe(hooks) {
   }
 
   function newProject() {
+    leaveAb();
     if (ir.layers.length && !confirm("Start a new project? The current one and its versions are cleared.")) return;
     engine.stop(); history.reset(); ir = history.working; loopId = null; engine.loop = null; engine.pos = 0; engine.setSong(ir);
     render(); hooks.syncUrl();
@@ -476,9 +526,8 @@ export function createVibe(hooks) {
     const top = el("div", "vb-lane-row");
     const name = el("span", "vb-lane-name", l.name); name.title = l.promptPhrase || l.name;
     // Studio audio says what kind it is on the second row (a note layer shows its instrument there instead).
-    const badgeText = l.kind === "stem" ? "Studio Stem" : l.kind === "repaint" ? "Repaint" : "AI Layer";
     if (l.kind === "repaint" && l.region) name.textContent = `${fmt(l.region.start)}-${fmt(l.region.end)}`;
-    const badge = isStem(l) ? el("span", "vb-badge stem", badgeText) : null;
+    const badge = null;
     const tog = (label, key, tip) => {
       const b = btn(`vb-tog ${key}`, ""); b.setAttribute("aria-pressed", String(Boolean(l[key]))); b.title = tip; b.setAttribute("aria-label", tip);
       if (key === "locked") b.innerHTML = ICON.lock; else b.textContent = label;
@@ -499,7 +548,7 @@ export function createVibe(hooks) {
     const vol = el("input", "vb-vol"); vol.type = "range"; vol.min = "0"; vol.max = "1"; vol.step = "0.01"; vol.value = String(l.volume);
     vol.style.setProperty("--v", `${Math.round(l.volume * 100)}%`);
     vol.setAttribute("aria-label", `${l.name} volume`);
-    vol.oninput = () => { const v = Number(vol.value); vol.style.setProperty("--v", `${Math.round(v * 100)}%`); const layer = ir.layers.find((x) => x.id === l.id); if (!layer) return; layer.volume = v; engine.setSong(ir); };
+    vol.oninput = () => { leaveAb(); const v = Number(vol.value); vol.style.setProperty("--v", `${Math.round(v * 100)}%`); const layer = ir.layers.find((x) => x.id === l.id); if (!layer) return; layer.volume = v; engine.setSong(ir); };
     vol.onchange = () => setWorking(ir, { quiet: true });
     bottom.append(...[badge, pill, vol].filter(Boolean));
     if (isStem(l) && l.flacUrl) {
@@ -681,6 +730,7 @@ export function createVibe(hooks) {
   function drawPlayhead(beat) {
     const bpb = meterBeats(ir.meter), bar = Math.floor(beat / bpb) + 1, inBar = Math.floor(beat % bpb) + 1;
     $("vb-pos").textContent = `Bar ${bar}.${inBar}`;
+    if (ir.layers.length) waveTick(beat);
     const first = lanes.querySelector(".vb-clip");
     if (!first) return;
     const host = $("vb-arrange").getBoundingClientRect(), b = first.getBoundingClientRect();
@@ -688,6 +738,344 @@ export function createVibe(hooks) {
     playhead.style.transform = `translateX(${b.left - host.left + (beat / L) * b.width}px)`;
     if (!engine.playing && $("vb-play").classList.contains("on")) renderTransport();
   }
+
+  // ---------- Vibe view: one song header, the Energy Wave with its curve, instrument tiles, starters when empty
+  const SVGNS = "http://www.w3.org/2000/svg";
+  const svgEl = (tag, attrs = {}) => { const e = document.createElementNS(SVGNS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e; };
+  const keyLabel = (k) => String(k).replace(/ (\w)/, (m, c) => ` ${c.toUpperCase()}`);
+  const clamp01 = (v) => Math.max(0, Math.min(1, v));
+  const secEnergy = (s) => (energyLive?.id === s.id ? energyLive.energy : s.energy);
+  const smooth = (t) => t * t * (3 - 2 * t);
+  let activeSec = -1;
+  let waveFrame = 0;
+
+  function renderVibe() {
+    const empty = !ir.layers.length;
+    const title = $("vv-title");
+    if (document.activeElement !== title) title.value = ir.title || "";
+    title.size = Math.max(4, title.value.length + 1);
+    $("vv-meta").textContent = `${ir.bpm} BPM · ${keyLabel(ir.key)}`;
+    $("vv-stage").hidden = empty;
+    $("vv-tiles").hidden = empty;
+    $("vv-empty").hidden = !empty;
+    if (empty) renderStarterCards($("vv-empty"));
+    else { renderWave(); renderTiles(); }
+  }
+
+  // Curve geometry: section midpoints in px, the energy (0..1) at any x eases between them.
+  function waveModel() {
+    const svg = $("vv-wave"), w = svg.clientWidth, h = svg.clientHeight;
+    const spans = sectionSpans(ir), L = timelineBeats(ir) || 1;
+    const top = 18, bot = h - 14;
+    const pts = spans.map((s) => ({ x: ((s.start + s.end) / 2 / L) * w, e: secEnergy(s) / 100, s }));
+    const energyAt = (x) => {
+      if (!pts.length) return 0.7;
+      if (x <= pts[0].x) return pts[0].e;
+      for (let i = 1; i < pts.length; i++) if (x <= pts[i].x) { const a = pts[i - 1], b = pts[i]; return a.e + (b.e - a.e) * smooth((x - a.x) / Math.max(1, b.x - a.x)); }
+      return pts[pts.length - 1].e;
+    };
+    const eY = (e) => bot - 4 - e * (bot - top - 8);
+    return { svg, w, h, spans, L, top, bot, pts, energyAt, eY };
+  }
+
+  // Each audible layer's activity per column (sustained notes, drum hits, stem peaks), normalized and smoothed.
+  function layerEnvelopes(N, L) {
+    const out = [];
+    ir.layers.forEach((l, li) => {
+      if (!engine.audible(l)) return;
+      const bins = new Float32Array(N);
+      const col = (beat) => Math.max(0, Math.min(N - 1, Math.floor((beat / L) * N)));
+      if (isStem(l)) {
+        const st = loadedStem(l.stemUrl), spb = 60 / ir.bpm;
+        const b0 = (l.offsetSec || 0) / spb, b1 = b0 + (l.duration || 0) / spb;
+        for (let c = col(b0); c <= col(Math.max(b0, b1 - 1e-6)); c++) {
+          let v = 0.6;
+          if (st?.peaks?.data?.length) { const d = st.peaks.data, f = ((c + 0.5) / N * L - b0) / Math.max(1e-6, b1 - b0); v = d[Math.max(0, Math.min(d.length - 1, Math.floor(f * d.length)))] || 0; }
+          bins[c] += v;
+        }
+      } else if (isDrums(l)) {
+        for (const hh of l.drumHits) bins[col(hh.step / 4)] += hh.vel / 127;
+      } else {
+        for (const n of l.notes) for (let c = col(n.start), e = col(n.start + n.dur - 1e-6); c <= e; c++) bins[c] += n.vel / 127;
+      }
+      let max = 0; for (const v of bins) if (v > max) max = v;
+      const sm = new Float32Array(N);
+      for (let c = 0; c < N; c++) { let a = 0, k = 0; for (let d = -2; d <= 2; d++) { const j = c + d; if (j >= 0 && j < N) { a += bins[j] * (3 - Math.abs(d)); k += 3 - Math.abs(d); } } sm[c] = max ? a / k / max : 0; }
+      out.push({ l, li, env: sm });
+    });
+    return out;
+  }
+
+  // Catmull-Rom through points, as cubic Beziers.
+  function curvePath(pts, move = true) {
+    if (!pts.length) return "";
+    let d = move ? `M${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}` : `L${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0 = pts[i - 1] || pts[i], p1 = pts[i], p2 = pts[i + 1], p3 = pts[i + 2] || p2;
+      const c1 = [p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6], c2 = [p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6];
+      d += ` C${c1[0].toFixed(1)} ${c1[1].toFixed(1)} ${c2[0].toFixed(1)} ${c2[1].toFixed(1)} ${p2[0].toFixed(1)} ${p2[1].toFixed(1)}`;
+    }
+    return d;
+  }
+
+  function renderWave() {
+    const m = waveModel(), { svg, w, h, spans, L, top, bot, pts, energyAt, eY } = m;
+    if (!w || !h) return;
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    svg.classList.toggle("is-before", Boolean(ab));
+    svg.replaceChildren();
+    const N = Math.max(48, Math.min(260, Math.round(w / 6)));
+    const xOf = (c) => (c / (N - 1)) * w;
+    const cur = spans.findIndex((s) => engine.pos >= s.start && engine.pos < s.end);
+    // The playing section sits on a faint band; dividers between sections.
+    if (cur >= 0 && (engine.playing || engine.pos > 0)) svg.append(svgEl("rect", { x: (spans[cur].start / L) * w, y: 0, width: ((spans[cur].end - spans[cur].start) / L) * w, height: h, fill: "var(--surface)", opacity: "0.55" }));
+    for (const s of spans) if (s.start > 0) svg.append(svgEl("line", { x1: (s.start / L) * w, x2: (s.start / L) * w, y1: 0, y2: h, stroke: "var(--line)", "stroke-dasharray": "3 4", opacity: "0.7" }));
+    // Stacked layer bands around the middle line, each as thick as its activity and the section's energy.
+    const env = layerEnvelopes(N, L);
+    const mid = (top + bot) / 2 + 4, room = (bot - top) * 0.84, share = room / Math.max(2.6, env.length * 0.9);
+    const thick = env.map(({ env: e }, i) => Array.from({ length: N }, (_, c) => share * (0.16 + 0.84 * e[c]) * (0.2 + 0.8 * energyAt(xOf(c))) * (0.88 + 0.12 * Math.sin(c * 0.55 + i * 1.7))));
+    const total = Array.from({ length: N }, (_, c) => thick.reduce((a, t) => a + t[c], 0));
+    const acc = new Float32Array(N);
+    env.forEach(({ li }, i) => {
+      const upper = [], lower = [];
+      for (let c = 0; c < N; c++) {
+        const y0 = mid - total[c] / 2 + acc[c];
+        upper.push([xOf(c), y0]); lower.push([xOf(c), y0 + thick[i][c]]);
+        acc[c] += thick[i][c];
+      }
+      const d = `${curvePath(upper)} ${curvePath(lower.reverse(), false)} Z`;
+      svg.append(svgEl("path", { d, fill: `var(${LAYER_VARS[li % LAYER_VARS.length]})`, class: "vv-band" }));
+    });
+    // Energy curve: soft fill beneath, the line, a handle per section.
+    const line = Array.from({ length: N }, (_, c) => [xOf(c), eY(energyAt(xOf(c)))]);
+    const d = curvePath(line);
+    svg.append(svgEl("path", { d: `${d} L${w} ${h} L0 ${h} Z`, fill: "var(--layer-1)", opacity: "0.06" }));
+    svg.append(svgEl("path", { d, fill: "none", stroke: "var(--layer-1)", "stroke-width": "2.2", "stroke-linecap": "round", class: "vv-curve" }));
+    pts.forEach((p, i) => {
+      const on = energyLive?.id === p.s.id || i === cur;
+      const g = svgEl("circle", { cx: p.x, cy: eY(p.e), r: on ? 6.5 : 5, class: "vv-handle", "data-id": p.s.id, fill: "var(--surface)", stroke: "var(--layer-1)", "stroke-width": "2.2" });
+      svg.append(g);
+    });
+    const ph = svgEl("line", { id: "vv-ph", x1: 0, x2: 0, y1: 0, y2: h, stroke: "var(--amber)", "stroke-width": "2", "stroke-linecap": "round" });
+    svg.append(ph);
+    waveTick(engine.pos, true);
+    renderSections(cur);
+  }
+
+  function renderSections(cur) {
+    const host = $("vv-secs"); host.replaceChildren();
+    const spans = sectionSpans(ir), L = timelineBeats(ir) || 1;
+    spans.forEach((s, i) => {
+      const b = btn(`vv-sec${i === cur ? " on" : ""}`, "");
+      b.style.width = `${((s.end - s.start) / L) * 100}%`;
+      b.append(el("span", "vv-sec-name", s.name), el("span", "vv-sec-e", String(secEnergy(s))));
+      b.onclick = () => { engine.seek(s.start); drawPlayhead(s.start); };
+      host.append(b);
+    });
+    activeSec = cur;
+  }
+
+  // Per frame: the wave's playhead and the section highlight (the wave redraws only when the section changes).
+  function waveTick(beat, force = false) {
+    const ph = document.getElementById("vv-ph"), svg = $("vv-wave");
+    if (!ph || !svg.clientWidth) return;
+    const L = timelineBeats(ir) || 1, x = (beat / L) * svg.clientWidth;
+    ph.setAttribute("x1", x.toFixed(1)); ph.setAttribute("x2", x.toFixed(1));
+    ph.style.opacity = engine.playing || beat > 0 ? "1" : "0";
+    if (force) return;
+    const cur = sectionSpans(ir).findIndex((s) => beat >= s.start && beat < s.end);
+    if (cur !== activeSec && !energyLive) renderWave();
+  }
+
+  // Drag a handle up or down: the curve and the wave follow live; release commits set_section_energy. Anywhere else
+  // on the wave seeks.
+  function bindWave() {
+    const svg = $("vv-wave");
+    let drag = null;
+    const local = (e) => { const r = svg.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+    const nearHandle = (p) => {
+      const m = waveModel();
+      let best = null, bestD = 24;
+      for (const q of m.pts) { const dx = Math.abs(q.x - p.x), dy = Math.abs(m.eY(q.e) - p.y); if (dx < 22 && dy < 30 && dx + dy * 0.5 < bestD) { best = q; bestD = dx + dy * 0.5; } }
+      return best ? { q: best, m } : null;
+    };
+    const redraw = () => { if (waveFrame) return; waveFrame = requestAnimationFrame(() => { waveFrame = 0; renderWave(); }); };
+    svg.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || !ir.layers.length) return;
+      const p = local(e), hit = nearHandle(p);
+      svg.setPointerCapture(e.pointerId);
+      if (hit) {
+        drag = { kind: "energy", id: hit.q.s.id, name: hit.q.s.name, from: hit.q.s.energy };
+        energyLive = { id: drag.id, energy: drag.from };
+        svg.classList.add("dragging");
+        redraw();
+      } else {
+        const L = timelineBeats(ir) || 1;
+        drag = { kind: "seek", beat: clamp01(p.x / svg.clientWidth) * L };
+        waveTick(drag.beat, true);
+      }
+    });
+    svg.addEventListener("pointermove", (e) => {
+      const p = local(e);
+      if (!drag) { svg.style.cursor = ir.layers.length && nearHandle(p) ? "ns-resize" : "pointer"; return; }
+      if (drag.kind === "energy") {
+        const m = waveModel();
+        const v = Math.round(clamp01((m.bot - 4 - p.y) / (m.bot - m.top - 8)) * 100);
+        if (v !== energyLive.energy) { energyLive = { id: drag.id, energy: v }; redraw(); }
+      } else {
+        drag.beat = clamp01(p.x / svg.clientWidth) * (timelineBeats(ir) || 1);
+        waveTick(drag.beat, true);
+      }
+    });
+    const end = () => {
+      const d = drag; drag = null;
+      if (!d) return;
+      svg.classList.remove("dragging");
+      if (d.kind === "seek") { engine.seek(d.beat); drawPlayhead(d.beat); return; }
+      const value = energyLive?.energy;
+      energyLive = null;
+      if (value == null || value === d.from) { renderWave(); return; }
+      applyAssistantPatch({ ops: [{ op: "set_section_energy", sectionId: d.id, energy: value, scaleVelocity: true }], message: `${d.name} energy ${value}` });
+    };
+    svg.addEventListener("pointerup", end);
+    svg.addEventListener("pointercancel", end);
+  }
+
+  // Tiles: dot, full name, lock. Click mutes, the lock locks, a double click opens the layer in Studio.
+  const tileEls = new Map();
+  function renderTiles() {
+    const host = $("vv-tiles");
+    const seen = new Set();
+    ir.layers.forEach((l, i) => {
+      seen.add(l.id);
+      let t = tileEls.get(l.id);
+      if (!t) {
+        t = el("div", "tile"); t.tabIndex = 0; t.setAttribute("role", "button");
+        const lock = btn("tile-lock", "");
+        t.append(el("span", "tile-dot"), el("span", "tile-name"), lock);
+        const id = l.id;
+        lock.onclick = (e) => { e.stopPropagation(); editLayer(id, (y) => { y.locked = !y.locked; }); };
+        t.onclick = (e) => { if (e.detail > 1) return; editLayer(id, (y) => { y.muted = !y.muted; }); };
+        t.ondblclick = () => {
+          editLayer(id, (y) => { y.muted = !y.muted; });
+          const x = ir.layers.find((y) => y.id === id); if (!x) return;
+          if (!isStem(x) && !isDrums(x)) hooks.openLayerInRoll(structuredClone(x), structuredClone(ir)); else hooks.showStudio?.();
+        };
+        t.onkeydown = (e) => { if (e.target === t && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); editLayer(id, (y) => { y.muted = !y.muted; }); } };
+        tileEls.set(l.id, t);
+      }
+      t.style.setProperty("--c", `var(${LAYER_VARS[i % LAYER_VARS.length]})`);
+      t.querySelector(".tile-name").textContent = l.name;
+      t.setAttribute("aria-label", l.name);
+      t.classList.toggle("muted", !engine.audible(l));
+      t.classList.toggle("locked", l.locked);
+      t.setAttribute("aria-pressed", String(!l.muted));
+      t.title = isStem(l) ? l.name : layerLabel(l) || l.name;
+      const lock = t.querySelector(".tile-lock");
+      lock.innerHTML = l.locked ? ICON.lockOn : ICON.lockOff;
+      lock.setAttribute("aria-label", l.locked ? `Unlock ${l.name}` : `Lock ${l.name}`);
+      lock.setAttribute("aria-pressed", String(l.locked));
+      host.append(t);
+    });
+    for (const [id, t] of tileEls) if (!seen.has(id)) { t.remove(); tileEls.delete(id); }
+    let add = host.querySelector(".tile-add");
+    if (!add) { add = btn("tile-add", "+ Add", () => hooks.focusProducer?.("Add ")); }
+    host.append(add);
+  }
+
+  // ---------- starters: four complete songs that load and play at once, or a blank song
+  function loadStarter(id) {
+    const song = buildStarter(id);
+    if (!song) throw new Error(`No starter "${id}"`);
+    leaveAb();
+    engine.stop(); engine.pos = 0; loopId = null; engine.loop = null;
+    if (ir.layers.length || history.version) history.newBranch(song.title);
+    setWorking({ ...song, id: `song-${Date.now().toString(36)}` }, { commit: `Starter: ${song.title}` });
+    hooks.syncUrl();
+    engine.play(); renderTransport(); drawPlayhead(engine.pos);
+    return `Loaded ${song.title}`;
+  }
+
+  function starterCard(s, onPick) {
+    const b = btn("starter-card", "", () => { onPick?.(); try { loadStarter(s.id); } catch (e) { hooks.toast(String(e.message || e)); } });
+    b.dataset.starter = s.id;
+    b.append(el("b", "", s.title), el("span", "", s.tag));
+    b.title = `${s.genre} · ${s.bpm} BPM · ${keyLabel(s.key)}`;
+    return b;
+  }
+  function renderStarterCards(host) {
+    if (host.childElementCount === STARTERS.length) return;
+    host.replaceChildren(...STARTERS.map((s) => starterCard(s)));
+  }
+  const starterPop = el("div", "popover vb-menu starter-pop"); starterPop.setAttribute("popover", ""); document.body.append(starterPop);
+  function openStarters(anchor) {
+    starterPop.replaceChildren();
+    const grid = el("div", "starter-grid");
+    grid.append(...STARTERS.map((s) => starterCard(s, () => starterPop.hidePopover())));
+    const blank = btn("vb-menu-item", "Blank song", () => { starterPop.hidePopover(); startCanvas("New idea"); });
+    starterPop.append(grid, blank);
+    starterPop.showPopover();
+    const r = anchor.getBoundingClientRect();
+    starterPop.style.left = `${Math.max(12, Math.min(r.right - starterPop.offsetWidth, innerWidth - starterPop.offsetWidth - 12))}px`;
+    starterPop.style.top = `${r.bottom + 6}px`;
+  }
+
+  // ---------- A/B pill: Before | vN, only when this version has one before it
+  function renderAb() {
+    const seg = $("ab-seg");
+    const p = ab ? history.commitOf(ab.v) : beforeCommit();
+    seg.hidden = !p;
+    if (!p) return;
+    const [a, b] = seg.querySelectorAll("button");
+    b.textContent = history.version || "Now";
+    a.setAttribute("aria-pressed", String(Boolean(ab)));
+    b.setAttribute("aria-pressed", String(!ab));
+  }
+
+  // ---------- master bus strip (Studio · Tracks): drag for instant sound, release commits set_bus
+  const BUS_LABEL = { warmth: "Warmth", space: "Space", glue: "Glue", sidechain: "Sidechain" };
+  function renderDsp() {
+    for (const input of document.querySelectorAll("#dsp-strip input[data-bus]")) {
+      if (busLive) continue;
+      input.value = String(ir.bus[input.dataset.bus]);
+      input.style.setProperty("--v", `${ir.bus[input.dataset.bus]}%`);
+    }
+    renderSoundFont();
+  }
+  function renderSoundFont() {
+    const dot = $("sf-dot"); if (!dot) return;
+    const st = sound.soundFontStatus();
+    dot.dataset.state = st.ready ? "ready" : st.loading ? "loading" : "synth";
+    dot.dataset.tip = st.ready ? st.name || "SoundFont" : st.loading ? "Loading SoundFont..." : "Synth";
+    dot.setAttribute("aria-label", dot.dataset.tip);
+  }
+  for (const input of document.querySelectorAll("#dsp-strip input[data-bus]")) {
+    const k = input.dataset.bus;
+    input.oninput = () => {
+      busLive = { ...(busLive || ir.bus), [k]: Number(input.value) };
+      input.style.setProperty("--v", `${input.value}%`);
+      sound.ensure(); sound.setBus(busLive);
+    };
+    input.onchange = () => {
+      const v = Number(input.value);
+      busLive = null;
+      if (v === ir.bus[k]) return;
+      runOps([{ op: "set_bus", [k]: v }], `${BUS_LABEL[k]} ${v}`);
+    };
+  }
+
+  $("ab-seg").onclick = (e) => { const b = e.target.closest("button"); if (b) toggleAb(b.dataset.take === "before" ? "before" : "head"); };
+  $("vv-title").onchange = () => {
+    const t = $("vv-title").value.trim().slice(0, 60);
+    if (!t || t === (ab ? ab.head.title : ir.title)) { $("vv-title").value = ir.title; return; }
+    leaveAb();
+    setWorking({ ...ir, title: t }, { commit: `Rename to ${t}` });
+  };
+  $("vv-title").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); e.target.blur(); } else if (e.key === "Escape") { e.target.value = ir.title; e.target.blur(); } };
+  $("vv-meta").onclick = () => openVersionMenu();
+  $("vv-starters").onclick = (e) => openStarters(e.currentTarget);
+  bindWave();
+  new ResizeObserver(() => { if (ir.layers.length) renderWave(); }).observe($("vv-stage"));
 
   // ---------- sound menu (instrument or drum kit pill)
   const menu = el("div", "popover vb-menu"); menu.setAttribute("popover", ""); document.body.append(menu);
@@ -721,6 +1109,7 @@ export function createVibe(hooks) {
 
   // ---------- layer actions (the lane's "⋯"): every action is a song-patch op, committed as one version
   function runOps(ops, message) {
+    leaveAb();
     const res = applyPatch(ir, { ops, message });
     if (!res.applied.length) { hooks.toast(res.skipped[0]?.reason ? `Not changed: ${res.skipped[0].reason}` : "Nothing changed"); return null; }
     return setWorking(res.ir, { commit: res.message });
@@ -798,6 +1187,7 @@ export function createVibe(hooks) {
   // tempo, key, meter and length. Always appends onto the current song (or replaces targetLayerId) - never resets or
   // abandons the user's current branch.
   async function composeScoreLayer(p = {}) {
+    leaveAb();
     const prompt = String(p.prompt || "").trim();
     if (!prompt) throw new Error("Describe what to compose");
     const mode = p.mode === "replace" ? "replace" : "append";
@@ -826,6 +1216,7 @@ export function createVibe(hooks) {
       if ([2, 3, 4, 6].includes(beats)) body.timesignature = beats;
       const { abc } = await hooks.composeScore(body);
       // The song may have changed while the composer worked: mount onto what is there now.
+      leaveAb();
       const fill = !ir.layers.length;
       // The composer writes a score of its own length; the requested bars (or the song) are the limit.
       const want = bars * bpb;
@@ -892,6 +1283,7 @@ export function createVibe(hooks) {
   }
 
   async function extractLayerNotes(ref, { quiet = false } = {}) {
+    leaveAb();
     const l = findLayer(ref);
     if (!l) throw new Error(`No layer "${ref}" in this project`);
     if (!isStem(l)) throw new Error(`${l.name} already has notes`);
@@ -914,6 +1306,7 @@ export function createVibe(hooks) {
       const res = await transcribeHum(prep.wav, `${ir.title} - ${l.name}.wav`.replace(/[\\/:*?"<>|]+/g, " "), (s) => stage(s === "upload" ? `Uploading ${l.name}...` : `Transcribing ${l.name}...`));
       const notes = scoreNotesAt(res.abc, (l.offsetSec || 0) + prep.offsetSec);
       if (!notes.length) throw new Error(`No notes found in ${l.name}`);
+      leaveAb();
       if (!ir.layers.some((x) => x.id === l.id)) throw new Error(`${l.name} is no longer in this project`);
       const next = structuredClone(ir);
       let id = `${l.id}-notes`.slice(0, 32);
@@ -931,6 +1324,7 @@ export function createVibe(hooks) {
 
   // ---------- versions
   function checkout(branch, v) {
+    ab = null;
     const wasPlaying = engine.playing;
     history.checkout(branch, v);
     ir = history.working; engine.setSong(ir); applyLoop(); ensureLoaded();
@@ -942,6 +1336,7 @@ export function createVibe(hooks) {
 
   // ---------- render to ACE Music
   async function renderTrack() {
+    leaveAb();
     const button = $("vb-render") || { disabled: false };
     if (!history.version) setWorking(ir, { commit: "Snapshot for render" });
     const v = history.version;
@@ -999,6 +1394,7 @@ export function createVibe(hooks) {
   // locked to the song's exact ABC score, then Demucs splits it into 6 synced stems and mutes the dry MIDI draft
   // (mixSource = "stem") so the user hears a tight studio band immediately and can mix or layer on top.
   async function renderToStems(p = {}) {
+    leaveAb();
     if (!ir.layers.some((l) => !isStem(l) && !isDrums(l) && l.notes.length)) {
       throw new Error("Add or import a melody first so the band has notes to follow");
     }
@@ -1094,6 +1490,7 @@ export function createVibe(hooks) {
     renderRenderStatus();
     try {
       const reply = await splitStems(sessionId);
+      leaveAb();
       const set = { sessionId, title: meta.title || "", duration: reply.duration, stems: reply.stems.map((x) => ({ name: x.name, url: x.url, active: x.active, peakDb: x.peak_db, rmsDb: x.rms_db })) };
       if (!ir.layers.length) {
         // An empty project takes the track's tempo, key and length so the timeline and bars line up.
@@ -1116,6 +1513,7 @@ export function createVibe(hooks) {
   }
 
   async function mountStems(set, names, message, { replace = false, mute = [], studioOnly = false } = {}) {
+    leaveAb();
     const next = structuredClone(ir);
     if (replace) next.layers = next.layers.filter((l) => !(isStem(l) && l.kind === "stem"));
     for (const l of next.layers) if (mute.includes(l.id)) l.muted = true;
@@ -1159,6 +1557,7 @@ export function createVibe(hooks) {
     Object.assign(snd.settings, sound.settings);
     snd.samples = sound.samples; snd.loading = Promise.resolve(sound.samples);
     snd.ensure(off);
+    snd.setBus(ir.bus);
     const dm = new DrumMachine(off, snd.comp);
     engine.setSong(ir);
     for (const l of ir.layers) {
@@ -1172,7 +1571,7 @@ export function createVibe(hooks) {
         const ch = dm.channel(l.drumKit, l.volume);
         for (const ev of track.list) if (ev.beat < L) dm.trigger(ch, ev.drum, lead + ev.beat * spb, ev.vel);
       } else {
-        const g = off.createGain(); g.gain.value = l.volume * 1.1; g.connect(snd.bus);
+        const g = off.createGain(); g.gain.value = l.volume * 1.1; g.connect(snd.layerChannel(l.instrument, l.fx).input);
         for (const ev of track.list) if (ev.beat < L) snd.note(ev.pitch, lead + ev.beat * spb, Math.max(0.05, ev.dur * spb * 0.98), ev.vel / 127, l.instrument, g);
       }
     }
@@ -1459,6 +1858,7 @@ export function createVibe(hooks) {
   // project does not hold gets a branch of its own, so the cover never lands on an unrelated song.
   function coverJob({ sessionId, title = "", prompt, lyrics = "", strength = 0.72, bpm = null, key = null, duration = null }) {
     if (!caps.cover) throw new Error("Cover is not available on this engine");
+    leaveAb();
     const text = String(prompt || "").trim(); if (!text) throw new Error("A cover needs a new style description");
     const s = Math.max(0.2, Math.min(1, Number.isFinite(+strength) && strength !== null && strength !== "" ? +strength : 0.72));
     const own = history.hasRender(sessionId) || ir.stemSet?.sessionId === sessionId || ir.layers.some((l) => l.sessionId === sessionId);
@@ -1471,6 +1871,7 @@ export function createVibe(hooks) {
   }
 
   function openBranch(title) {
+    leaveAb();
     engine.stop(); engine.pos = 0; loopId = null;
     history.newBranch(title);
     ir = history.working; engine.setSong(ir); applyLoop(); render(); hooks.syncUrl();
@@ -1524,6 +1925,7 @@ export function createVibe(hooks) {
 
   async function mountJob(job, data) {
     if (job.branch && job.branch !== history.branch && history.branches.includes(job.branch)) checkout(job.branch, null);
+    leaveAb();
     const before = history.version;
     const next = structuredClone(ir);
     const audio = { sourceMode: "stem", stemUrl: data.audio_url, flacUrl: data.flac_url || "", jobId: data.id, duration: data.duration, peakDb: data.peak_db, rmsDb: data.rms_db, volume: gainVolume(data), promptPhrase: job.meta.prompt };
@@ -1588,6 +1990,7 @@ export function createVibe(hooks) {
   // Imports any score model (from Piano Roll or a library track's ABC) as real editable note layers in Vibe.
   // Notes arrive in whole-note units and become quarter-note beats; voices keep their relative alignment and instruments.
   function mountScore(model, meta = {}) {
+    leaveAb();
     const voices = scoreToLayerNotes(model);
     if (!voices.length) throw new Error("No notes found in this score");
     const meter = /^\d+\s*\/\s*\d+$/.test(String(model.meter || "")) ? String(model.meter).replace(/\s/g, "") : "4/4";
@@ -1662,6 +2065,7 @@ export function createVibe(hooks) {
   // The hum becomes Layer 1 of a fresh project. A project that already has layers keeps them: the hum opens on a
   // branch of its own, so nothing on the current line is replaced.
   function mountHum(mel, meta) {
+    leaveAb();
     engine.stop(); engine.pos = 0; loopId = null;
     if (ir.layers.length) history.newBranch(`Hum ${new Date().toTimeString().slice(0, 5)}`);
     const base = history.working;
@@ -1705,6 +2109,7 @@ export function createVibe(hooks) {
   }
 
   function applyAssistantPatch(data) {
+    leaveAb();
     const res = applyPatch(ir, data);
     let c = null;
     if (res.applied.length) c = setWorking(res.ir, { commit: res.message });
@@ -1721,6 +2126,7 @@ export function createVibe(hooks) {
   }
 
   function setLayer(ref, p = {}) {
+    leaveAb();
     const l = findLayer(ref);
     if (!l) throw new Error(`No layer "${ref}" in this project`);
     if (p.remove) { const next = structuredClone(ir); next.layers = next.layers.filter((x) => x.id !== l.id); setWorking(next, { commit: `Remove ${l.name}` }); return `Removed ${l.name}`; }
@@ -1744,13 +2150,14 @@ export function createVibe(hooks) {
   // ---------- wire static controls
   $("vb-play").onclick = () => { engine.toggle(); renderTransport(); };
   $("vb-bpm").onchange = () => {
+    leaveAb();
     const v = Number($("vb-bpm").value);
     if (!(v >= 40 && v <= 220)) { $("vb-bpm").value = String(ir.bpm); return; }
     setWorking({ ...ir, bpm: v }, { commit: `Tempo ${v} BPM` });
   };
   const keySel = $("vb-key");
   for (const k of KEY_NAMES) keySel.append(new Option(k.label, k.value));
-  keySel.onchange = () => setWorking({ ...ir, key: keySel.value.replace("♯", "#").replace("♭", "b") }, { commit: `Key ${keySel.value}` });
+  keySel.onchange = () => { leaveAb(); setWorking({ ...ir, key: keySel.value.replace("♯", "#").replace("♭", "b") }, { commit: `Key ${keySel.value}` }); };
   $("vb-ver").onclick = openVersionMenu;
   async function refreshCaps(force = false) {
     if (caps.stems && !force) return caps;
@@ -1774,11 +2181,20 @@ export function createVibe(hooks) {
     // Piano Roll edits land in the working song as they happen; one commit when the roll closes or moves on.
     commitRollEdits() {
       if (!pendingRollEdit) return null;
+      leaveAb();
       const name = pendingRollEdit; pendingRollEdit = null;
       return setWorking(ir, { commit: `Edit ${name} in Piano Roll` });
     },
     toggle() { engine.toggle(); renderTransport(); },
-    redraw() { drawClips(); drawPlayhead(engine.pos); },
+    redraw() { drawClips(); if (ir.layers.length) renderWave(); drawPlayhead(engine.pos); },
+    // A/B: flip between this version and the one before it (side "before" | "head"); false when there is none.
+    toggleAb: (side) => toggleAb(side),
+    canCompare: () => Boolean(ab || beforeCommit()),
+    get comparing() { return Boolean(ab); },
+    leaveAb() { if (leaveAb()) render(); },
+    loadStarter,
+    starters: STARTERS,
+    refreshSoundFont: () => renderSoundFont(),
     drawNotes,
     urlParams() { return { branch: history.branch, v: history.version }; },
     applyUrl({ branch, v }) {
@@ -1788,6 +2204,7 @@ export function createVibe(hooks) {
     },
     // Notes edited in the Piano Roll (whole-note units) flow back into the layer; one commit when Vibe opens again.
     syncLayerInstrument(layerId, instrumentId) {
+      leaveAb();
       const layer = ir.layers.find((l) => l.id === layerId);
       if (!layer || isStem(layer) || isDrums(layer) || !INSTRUMENT_MAP[instrumentId] || layer.instrument === instrumentId) return;
       layer.instrument = instrumentId;
@@ -1795,6 +2212,7 @@ export function createVibe(hooks) {
       setWorking(ir, { quiet: true }); renderLanes();
     },
     syncLayerNotes(layerId, wholeNotes) {
+      leaveAb();
       const layer = ir.layers.find((l) => l.id === layerId); if (!layer) return;
       const old = new Map(layer.notes.map((n) => [`${n.pitch}@${n.start.toFixed(4)}`, n.vel]));
       layer.notes = wholeNotes.map((n) => { const start = n.start * 4; return { pitch: n.pitch, start, dur: n.dur * 4, vel: old.get(`${n.pitch}@${start.toFixed(4)}`) ?? 96 }; });
@@ -1803,6 +2221,7 @@ export function createVibe(hooks) {
     },
     // From the library: a track already in this project splits here; any other opens on a branch of its own.
     openTrack(sessionId, meta) {
+      leaveAb();
       if (ir.layers.length && !history.hasRender(sessionId) && ir.stemSet?.sessionId !== sessionId) openBranch(meta.title || "Track");
       return openStems(sessionId, { studioOnly: true, ...meta });
     },
@@ -1819,8 +2238,9 @@ export function createVibe(hooks) {
     applyPatch: applyAssistantPatch,
     // Actions the assistant runs; each returns a short past-tense label for the chat, or throws.
     act: {
-      setBpm(bpm) { const v = Math.round(Number(bpm)); if (!(v >= 40 && v <= 220)) throw new Error("BPM must be 40 to 220"); setWorking({ ...ir, bpm: v }, { commit: `Tempo ${v} BPM` }); return `Tempo ${v} BPM`; },
+      setBpm(bpm) { leaveAb(); const v = Math.round(Number(bpm)); if (!(v >= 40 && v <= 220)) throw new Error("BPM must be 40 to 220"); setWorking({ ...ir, bpm: v }, { commit: `Tempo ${v} BPM` }); return `Tempo ${v} BPM`; },
       setKey(key) {
+        leaveAb();
         const { tonic, acc, mode } = keyParts(key);
         const k = `${tonic}${acc} ${mode === "minor" ? "minor" : "major"}`;
         setWorking({ ...ir, key: k }, { commit: `Key ${k}` }); return `Key ${k}`;
@@ -1891,6 +2311,7 @@ export function createVibe(hooks) {
         return `Back to ${c.parent}`;
       },
       setMixSource(source) {
+        leaveAb();
         if (!["all", "draft", "stem"].includes(source)) throw new Error("source must be all, draft or stem");
         if (!(ir.layers.some(isStem) && ir.layers.some((l) => !isStem(l)))) throw new Error("Needs both note layers and studio audio");
         setWorking({ ...ir, mixSource: source }, { quiet: true }); render();

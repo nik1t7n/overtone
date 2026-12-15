@@ -2,6 +2,9 @@
 //   voice -> channel (layer volume) -> kit color (lowpass + tape drive) -> bus
 //   bus -> glue compressor -> limiter -> soft clip -> output, with a short room send.
 // Works on any BaseAudioContext, so OfflineAudioContext renders it the same way.
+// Every kick calls `onKick(time, velocity)`. When the output belongs to a studio MasterBus (sound.comp), that is
+// wired to the bus's sidechain at once, so kicks pump the bass/pad sub-bus whenever the song's sidechain is above 0.
+import { busForNode } from "./dsp.js";
 
 export const DRUM_VOICES = ["kick", "snare", "clap", "rim", "ch", "oh", "crash", "perc", "tom"];
 
@@ -165,6 +168,8 @@ export class DrumMachine {
     this.roomIn.connect(this.room).connect(this.glue);
     this.glue.connect(this.makeup).connect(this.limiter).connect(this.safety).connect(output);
     this.openHats = new WeakMap();
+    const master = busForNode(output);
+    this.onKick = master ? (time) => master.triggerSidechain(time) : null;
   }
 
   // One input per drum layer: its volume, then the kit's color, then the bus.
@@ -188,7 +193,9 @@ export class DrumMachine {
     const v = velGain(vel);
     const out = channel.input;
     switch (drum) {
-      case "kick": return this.kick(t, v, kit.kick, out);
+      case "kick":
+        if (typeof this.onKick === "function") { try { this.onKick(t, v); } catch {} }
+        return this.kick(t, v, kit.kick, out);
       case "snare": return this.snare(t, v, kit.snare, out);
       case "clap": return this.clap(t, v, kit.clap, out);
       case "rim": return this.rim(t, v, out);

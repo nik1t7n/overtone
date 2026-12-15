@@ -1,10 +1,13 @@
-// Piano roll audio engine: 37 musical instruments across 6 DAW categories feeding one warm bus.
-//   voices -> brightness lowpass -> dry ----------------> compressor -> limiter -> safety curve -> out
-//                                -> hall reverb -> wet -/
-// Grand Piano and Felt Piano use 21 local Salamander Grand Piano samples (A1..A6);
-// every other patch is synthesized with warm envelopes, filtered harmonics and levels matched to the piano.
+// Piano roll audio engine: 37 musical instruments across 6 DAW categories feeding the studio master bus (dsp.js).
+//   voices -> brightness lowpass -> MasterBus: warmth + tape -> glue -> dry/space reverb -> limiter -> safety -> out
+//   bass/pad voices (and their track channels) enter the bus through its sidechain sub-bus, so kicks can pump them.
+// Grand Piano and Felt Piano use 21 local Salamander Grand Piano samples (A1..A6). When a SoundFont 2 bank is
+// loaded (soundfont.js), acoustic and electric instruments play its multi-samples; every other patch, and every
+// patch without a bank, is synthesized with warm envelopes, filtered harmonics and levels matched to the piano.
 // Overdrive curves are built once per engine, so a note allocates nodes only. Works on AudioContext and
 // OfflineAudioContext alike (Vibe Export Master renders through the same voices).
+import { MasterBus, BUS_DEFAULTS, makeSafetyCurve, normalizeBus } from "./dsp.js";
+import { SoundFontBank, GM_PROGRAMS, SF2_INSTRUMENTS } from "./soundfont.js";
 
 const SAMPLE_NAMES = ["A1", "C2", "Ds2", "Fs2", "A2", "C3", "Ds3", "Fs3", "A3", "C4", "Ds4", "Fs4", "A4", "C5", "Ds5", "Fs5", "A5", "C6", "Ds6", "Fs6", "A6"];
 const SAMPLE_MIDI = SAMPLE_NAMES.map((_, i) => 33 + i * 3); // A1 = 33
@@ -89,6 +92,9 @@ const ALIAS_MAP = {
 };
 
 const DEFAULTS = { instrument: "piano", brightness: 5800, space: 0.28, pedal: 0.55 };
+// Sustained low and pad instruments ride the sidechain sub-bus, so a kick can pump them.
+const PAD_IDS = new Set(["juno", "strings", "choir", "synthbrass"]);
+const isDuckable = (id) => INSTRUMENT_MAP[id]?.category === "bass" || PAD_IDS.has(id);
 const freq = (p) => 440 * 2 ** ((p - 69) / 12);
 
 // Any spelling of a known name resolves ("Electric Guitar", "electric-guitar"); anything else plays as piano.
@@ -115,6 +121,9 @@ export class SoundEngine {
     this.organDriveCurve = makeTubeCurve(2.6, 0.12); // organ growl, Leslie preamp style
     this.gritCurve = makeTubeCurve(3.2, 0.06);       // 808 / bass grit
     this.safetyCurve = makeSafetyCurve();
+    this.soundfont = new SoundFontBank();
+    this.useSoundFont = true;
+    this.busSettings = null; // a song's { warmth, space, glue, sidechain }; null follows the space knob
   }
 
   save() { try { localStorage.setItem("studio.sound", JSON.stringify(this.settings)); } catch {} }
@@ -138,22 +147,16 @@ export class SoundEngine {
     const ctx = this.ctx = context || new AudioContext({ latencyHint: "interactive" });
     this.bus = ctx.createGain(); this.bus.gain.value = 0.8;
     this.tone = ctx.createBiquadFilter(); this.tone.type = "lowpass"; this.tone.Q.value = 0.5;
-    this.dry = ctx.createGain(); this.wet = ctx.createGain();
-    this.reverb = ctx.createConvolver(); this.reverb.buffer = hallImpulse(ctx, 2.8);
-    this.comp = ctx.createDynamicsCompressor();
-    this.comp.threshold.value = -16; this.comp.knee.value = 12; this.comp.ratio.value = 3;
-    this.comp.attack.value = 0.005; this.comp.release.value = 0.2;
-    // Brick-wall safety for full mixes (Vibe drums + layers); single instruments peak far below it.
-    this.limiter = ctx.createDynamicsCompressor();
-    this.limiter.threshold.value = -2; this.limiter.knee.value = 0; this.limiter.ratio.value = 20;
-    this.limiter.attack.value = 0.002; this.limiter.release.value = 0.1;
-    // A compressor has no hard ceiling (fast transients pass its attack), so the last stage is a waveshaper that is
-    // exactly unity below 0.7 and bends smoothly toward, never past, full scale.
-    this.safety = ctx.createWaveShaper(); this.safety.curve = this.safetyCurve; this.safety.oversample = "none";
-    this.bus.connect(this.tone);
-    this.tone.connect(this.dry).connect(this.comp);
-    this.tone.connect(this.reverb).connect(this.wet).connect(this.comp);
-    this.comp.connect(this.limiter).connect(this.safety).connect(ctx.destination);
+    // The master bus reuses the engine's shared curves, so no waveshaper ever gets a table built for it alone.
+    this.master = new MasterBus(ctx, ctx.destination, { tapeCurve: this.softClipCurve, safetyCurve: this.safetyCurve });
+    // Old names stay valid: Vibe routes drums and stems into `comp`, tests check `limiter -> safety -> out`.
+    this.comp = this.master.glue; this.limiter = this.master.limiter; this.safety = this.master.safety;
+    this.dry = this.master.dry; this.wet = this.master.wet; this.reverb = this.master.reverb;
+    this.bus.connect(this.tone).connect(this.master.input);
+    // Sidechain sub-bus: same brightness filter, then the bus's ducking gain.
+    this.duckBus = ctx.createGain(); this.duckBus.gain.value = 0.8;
+    this.duckTone = ctx.createBiquadFilter(); this.duckTone.type = "lowpass"; this.duckTone.Q.value = 0.5;
+    this.duckBus.connect(this.duckTone).connect(this.master.duck);
     this.noiseBuf = makeNoiseBuffer(ctx, 1.0);
     this.apply();
     this.preload().catch(() => {});
@@ -164,8 +167,38 @@ export class SoundEngine {
     if (!this.ctx) return;
     const t = this.ctx.currentTime, s = this.settings;
     this.tone.frequency.setTargetAtTime(s.brightness, t, 0.03);
-    this.wet.gain.setTargetAtTime(s.space * 1.35, t, 0.03);
-    this.dry.gain.setTargetAtTime(1 - s.space * 0.42, t, 0.03);
+    this.duckTone.frequency.setTargetAtTime(s.brightness, t, 0.03);
+    this.master.applySettings({ ...BUS_DEFAULTS, space: s.space * 100, ...(this.busSettings || {}) }, t);
+  }
+
+  // A song's master bus ({ warmth, space, glue, sidechain }, each 0..100); null returns to the knob settings.
+  setBus(bus) {
+    this.busSettings = bus && typeof bus === "object" ? normalizeBus(bus) : null;
+    this.apply();
+    return this.busSettings;
+  }
+
+  // Kick hit at `time`: pumps the bass/pad sub-bus by the song's sidechain amount (or `amount`, 0..1).
+  triggerSidechain(time, amount = null) { return this.master ? this.master.triggerSidechain(time, amount) : 0; }
+
+  // A mix strip for one layer (pan, drive, chorus, reverb send). Bass and pad instruments enter through the
+  // sidechain sub-bus. Connect a layer's volume gain to `.input`; call `.disconnect()` when the layer goes away.
+  layerChannel(instrumentId, fx = {}) {
+    this.ensure();
+    const duck = isDuckable(normalizeInstrument(instrumentId));
+    return this.master.createTrackChannel(fx, { dest: duck ? this.duckBus : this.bus });
+  }
+
+  // Load a SoundFont 2 bank (cached in IndexedDB). Resolves true when it is ready; never rejects.
+  loadSoundFont(url = "/api/soundfont") { return this.soundfont.loadFromUrl(url); }
+  soundFontStatus() { return { ...this.soundfont.status(), enabled: this.useSoundFont }; }
+
+  // The GM program to play from the SoundFont for this instrument, or null to synthesize it.
+  soundFontProgram(id) {
+    if (!this.useSoundFont || !this.soundfont.ready || !SF2_INSTRUMENTS.has(id)) return null;
+    if ((id === "piano" || id === "felt") && this.samples) return null; // Salamander is the better piano
+    const program = GM_PROGRAMS[id];
+    return program != null && this.soundfont.hasProgram(program) ? program : null;
   }
 
   set(key, value) {
@@ -188,9 +221,24 @@ export class SoundEngine {
   noteOn(pitch, when = 0, velocity = 0.8, instrumentId = null, output = null) {
     const ctx = this.ensure();
     const start = Math.max(when, ctx.currentTime);
-    const kind = this.resolveKind(instrumentId);
-    this.output = output;
+    const id = normalizeInstrument(instrumentId || this.settings.instrument);
+    const dest = output || (isDuckable(id) ? this.duckBus : this.bus);
+    const program = this.soundFontProgram(id);
+    if (program != null) {
+      const release = this.soundfont.playNote(ctx, id === "felt" ? this.feltFilter(ctx, dest) : dest, { program, midi: pitch, time: start, vel: velocity });
+      if (release) return release;
+    }
+    const kind = this.resolveKind(id);
+    this.output = dest;
     try { return this[kind](ctx, pitch, start, velocity); } finally { this.output = null; }
+  }
+
+  // Felt from a sampled piano: the same soft hammer lowpass as the Salamander felt voice, shared per destination.
+  feltFilter(ctx, dest) {
+    this.feltFilters ||= new WeakMap();
+    let lp = this.feltFilters.get(dest);
+    if (!lp) { lp = this.filt(ctx, "lowpass", 1150, 0.4); lp.connect(dest); this.feltFilters.set(dest, lp); }
+    return lp;
   }
 
   note(pitch, when, seconds, velocity = 0.8, instrumentId = null, output = null) {
@@ -328,16 +376,20 @@ export class SoundEngine {
     const lfoG = ctx.createGain(); lfoG.gain.value = 0.1;
     lfo.connect(lfoG).connect(trem.gain);
     lp.connect(trem).connect(g);
-    const body = ctx.createOscillator(); body.type = "sine"; body.frequency.value = f;
-    body.connect(lp);
+    // Two tines a few cents apart: the slow beating is the warm chorus of a real Rhodes.
+    const body = this.osc(ctx, "sine", f, -3), body2 = this.osc(ctx, "sine", f, 4);
+    const b2g = ctx.createGain(); b2g.gain.value = 0.45;
+    body.connect(lp); body2.connect(b2g).connect(lp);
+    // The tine bark: harder hits ring the second harmonic louder and longer.
     const tine = ctx.createOscillator(); tine.type = "sine"; tine.frequency.value = f * 2;
-    const tg = ctx.createGain(); tg.gain.setValueAtTime(0.28, start); tg.gain.setTargetAtTime(0, start, 0.13);
+    const tg = ctx.createGain(); tg.gain.setValueAtTime(0.16 + 0.2 * velocity, start); tg.gain.setTargetAtTime(0, start, 0.09 + 0.08 * velocity);
     tine.connect(tg).connect(lp);
     const bell = ctx.createOscillator(); bell.type = "sine"; bell.frequency.value = f * 4;
     const bg = ctx.createGain(); bg.gain.setValueAtTime(f < 1200 ? 0.07 : 0.02, start); bg.gain.setTargetAtTime(0, start, 0.05);
     bell.connect(bg).connect(lp);
-    for (const o of [body, tine, bell, lfo]) o.start(start);
-    return this.releaser(ctx, g, [body, tine, bell, lfo], 1.0);
+    const srcs = [body, body2, tine, bell, lfo];
+    for (const o of srcs) o.start(start);
+    return this.releaser(ctx, g, srcs, 1.0);
   }
 
   organ(ctx, pitch, start, velocity) {
@@ -454,9 +506,13 @@ export class SoundEngine {
     const a = ctx.createOscillator(); a.type = "triangle"; a.frequency.value = f;
     const b = ctx.createOscillator(); b.type = "sine"; b.frequency.value = f * 2;
     const bg = ctx.createGain(); bg.gain.value = 0.25; b.connect(bg).connect(lp);
+    // A second course a few cents sharp: the shimmer of two strings and a wooden body.
+    const c = this.osc(ctx, "triangle", f, 6);
+    const cg = ctx.createGain(); cg.gain.value = 0.35; c.connect(cg).connect(lp);
     a.connect(lp);
-    a.start(start); b.start(start);
-    return this.releaser(ctx, g, [a, b], 0.55);
+    const pick = this.burst(ctx, start, g, { f: Math.min(4200, f * 6), q: 0.9, level: 0.12 * velocity, decay: 0.01 });
+    a.start(start); b.start(start); c.start(start);
+    return this.releaser(ctx, g, [a, b, c, pick], 0.55);
   }
 
   eguitar(ctx, pitch, start, velocity) {
@@ -561,11 +617,15 @@ export class SoundEngine {
     lp.frequency.exponentialRampToValueAtTime(Math.max(180, f * 2.1), start + 0.16);
     lp.connect(g);
     const saw = ctx.createOscillator(); saw.type = "sawtooth"; saw.frequency.value = f;
+    const saw2 = this.osc(ctx, "sawtooth", f, 7);
+    const s2g = ctx.createGain(); s2g.gain.value = 0.45;
     const sub = ctx.createOscillator(); sub.type = "sine"; sub.frequency.value = f;
     const sg = ctx.createGain(); sg.gain.value = 0.7;
-    saw.connect(lp); sub.connect(sg).connect(lp);
-    saw.start(start); sub.start(start);
-    return this.releaser(ctx, g, [saw, sub], 0.45);
+    saw.connect(lp); saw2.connect(s2g).connect(lp); sub.connect(sg).connect(lp);
+    // Punch: a short click on the attack so the note speaks through a dense mix.
+    const click = this.burst(ctx, start, g, { f: 1400, q: 0.8, level: 0.2 * velocity, decay: 0.008 });
+    saw.start(start); saw2.start(start); sub.start(start);
+    return this.releaser(ctx, g, [saw, saw2, sub, click], 0.45);
   }
 
   funkbass(ctx, pitch, start, velocity) {
@@ -1058,16 +1118,6 @@ function makeTubeCurve(drive, bias) {
   return curve;
 }
 
-// Unity up to 0.7, then a smooth knee that never reaches 1 (inputs past +-1 hold the end value).
-function makeSafetyCurve() {
-  const n = 4097, c = new Float32Array(n);
-  for (let i = 0; i < n; i++) {
-    const x = (i * 2) / (n - 1) - 1, a = Math.abs(x);
-    c[i] = Math.sign(x) * (a <= 0.7 ? a : 0.7 + 0.28 * Math.tanh((a - 0.7) / 0.28));
-  }
-  return c;
-}
-
 function makeSoftClipCurve() {
   const n = 256, curve = new Float32Array(n);
   for (let i = 0; i < n; i++) {
@@ -1075,25 +1125,6 @@ function makeSoftClipCurve() {
     curve[i] = Math.tanh(x * 1.6);
   }
   return curve;
-}
-
-// Stereo hall reverb: decaying noise, softened toward the tail, slightly different per ear.
-function hallImpulse(ctx, seconds) {
-  const rate = ctx.sampleRate, length = Math.floor(rate * seconds);
-  const buffer = ctx.createBuffer(2, length, rate);
-  const predelay = Math.floor(rate * 0.014);
-  for (let ch = 0; ch < 2; ch++) {
-    const data = buffer.getChannelData(ch);
-    let low = 0;
-    for (let i = predelay; i < length; i++) {
-      const t = (i - predelay) / rate;
-      const decay = Math.exp(-t / 0.62);
-      const k = 0.55 - 0.45 * Math.min(1, t / seconds);
-      low += k * ((Math.random() * 2 - 1) - low);
-      data[i] = low * decay * 0.5;
-    }
-  }
-  return buffer;
 }
 
 export const sound = new SoundEngine();

@@ -49,7 +49,7 @@ export function createAssistant(hooks) {
   function tile() {
     const state = streaming || hum.busy ? "working" : unread ? "ready" : "idle";
     for (const t of document.querySelectorAll(".as-tile")) t.dataset.state = state;
-    $("as-rail-tile").setAttribute("aria-label", state === "ready" ? "Assistant - answer ready" : state === "working" ? "Assistant - working" : "Assistant");
+    $("as-rail-tile").setAttribute("aria-label", state === "ready" ? "Producer - answer ready" : state === "working" ? "Producer - working" : "Producer");
   }
 
   // ---------- log
@@ -62,11 +62,45 @@ export function createAssistant(hooks) {
     }
     for (const m of data.messages) log.append(messageEl(m));
     log.scrollTop = log.scrollHeight;
+    renderChips();
+  }
+
+  // What the producer did this turn (skills loaded, critic score, timing) as one quiet line that opens to the steps.
+  function traceEl(m) {
+    const d = el("details", "as-trace");
+    if (m.traceOpen) d.open = true;
+    d.ontoggle = () => { m.traceOpen = d.open; };
+    const live = Boolean(m.phase);
+    const skill = m.traces.find((t) => t.kind === "skill");
+    const label = live ? m.traces[m.traces.length - 1].step : `${skill?.name || "Producer"} · ${m.traces.length} ${m.traces.length === 1 ? "step" : "steps"}`;
+    const sum = el("summary", live ? "live" : "", label);
+    const list = el("div", "as-steps");
+    for (const t of m.traces) { const row = el("div", "as-step"); row.append(el("i", "", "✓"), el("span", "", t.step)); list.append(row); }
+    d.append(sum, list);
+    return d;
+  }
+
+  // Three one-tap ideas above the input: starter vibes on an empty song, next moves once it has layers.
+  function chipIdeas() {
+    const song = hooks.song?.();
+    const layers = song?.layers || [];
+    if (!layers.length) return ["Tokyo J-rock anthem with a felt piano", "Dark post-punk for a night drive", "Rainy lo-fi to study to"];
+    const has = (re) => layers.some((l) => re.test(`${l.role} ${l.instrument} ${l.name}`.toLowerCase()));
+    const third = !has(/bass/) ? "Add driving bass" : !has(/drum/) ? "Add a tight groove" : !has(/melody|lead/) ? "Write a catchy hook" : "Tighten the groove";
+    return ["Make chorus explode", "Warmer & intimate", third];
+  }
+  function renderChips() {
+    const host = $("as-chips"); if (!host) return;
+    const ideas = chipIdeas();
+    if (host.dataset.ideas === ideas.join("|")) { for (const b of host.children) b.disabled = Boolean(streaming); return; }
+    host.dataset.ideas = ideas.join("|");
+    host.replaceChildren(...ideas.map((t) => { const b = btn("as-chip", t, () => send(t)); b.disabled = Boolean(streaming); return b; }));
   }
 
   function messageEl(m) {
     const wrap = el("div", `as-msg ${m.role === "user" ? "me" : "ai"}`);
     const text = m.role === "user" ? m.content : prose(m.content);
+    if (m.role !== "user" && m.traces?.length) wrap.append(traceEl(m));
     if (text && m.role === "user") wrap.append(el("div", "as-text", text));
     else if (text) { const t = el("div", "as-text md"); t.append(renderMarkdown(text, { partial: Boolean(m.phase) })); wrap.append(t); }
     if (m.role !== "user") {
@@ -96,13 +130,13 @@ export function createAssistant(hooks) {
     if (!isOpen()) setOpen(true, { focus: false });
     input.value = ""; autoSize();
     data.messages.push({ role: "user", content: text, at: Date.now() });
-    const reply = { role: "assistant", content: "", at: Date.now(), pills: [], phase: "thinking" };
+    const reply = { role: "assistant", content: "", at: Date.now(), pills: [], traces: [], phase: "thinking" };
     data.messages.push(reply);
     render();
     const node = log.lastElementChild;
     const update = () => { node.replaceChildren(...messageEl(reply).childNodes); log.scrollTop = log.scrollHeight; };
     const ctrl = new AbortController();
-    streaming = ctrl; setSending(true); tile();
+    streaming = ctrl; setSending(true); tile(); renderChips();
     const t0 = performance.now();
     let chain = Promise.resolve();
     const run = (fn) => { chain = chain.then(fn).catch((e) => { reply.pills.push({ ok: false, text: String(e.message || e) }); }).then(update); };
@@ -126,6 +160,8 @@ export function createAssistant(hooks) {
             for (const s of res.skipped || []) reply.pills.push({ ok: false, text: String(s) });
             if (res.v) reply.v = res.v;
           });
+        } else if (event === "trace") {
+          if (payload?.step) { reply.traces.push({ step: String(payload.step), kind: payload.kind || "", name: payload.name || "" }); update(); }
         } else if (event === "error") {
           reply.error = payload.message; update();
         } else if (event === "done") {
@@ -142,7 +178,7 @@ export function createAssistant(hooks) {
       save();
       streaming = null; setSending(false);
       if (!isOpen()) unread = true;
-      tile(); update();
+      tile(); update(); renderChips();
     }
   }
 
@@ -374,5 +410,13 @@ export function createAssistant(hooks) {
     if (!data.messages.length) render();
   }
 
-  return { send, note, setOpen, isOpen, setHint, startHum: startRecording, humFile: processHum, chooseFile: chooseDrop, newChat, get messages() { return data.messages; } };
+  // Open the panel with the cursor in the input, optionally starting a sentence for the person to finish.
+  function focusInput(prefix = "") {
+    setOpen(true, { focus: false });
+    if (prefix && !input.value.trim()) input.value = prefix;
+    autoSize();
+    requestAnimationFrame(() => { input.focus(); input.setSelectionRange(input.value.length, input.value.length); });
+  }
+
+  return { send, note, setOpen, isOpen, setHint, focusInput, refreshChips: renderChips, startHum: startRecording, humFile: processHum, chooseFile: chooseDrop, newChat, get messages() { return data.messages; } };
 }

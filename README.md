@@ -24,7 +24,7 @@
 
 **Overtone** brings **vibe producing** to local music creation - like vibe coding, for music. Describe a feeling, sketch or hum a melody, lock the parts you love, render a unified studio band into 6 synced stems, and iterate layer by layer with Git-style versioning.
 
-It runs with **zero `node_modules`**, **zero frontend bundler**, and **zero required Python packages** for the core studio. Start in 2 seconds on any laptop in Tier 0 (full WebAudio DAW + Piano Roll + 37 synths + 9 drum kits + AI Producer), then plug in local Apple Silicon or CUDA audio models whenever you want neural band rendering, 6-stem splitting, Lego overdubs, Repaint, and 1-to-1 lyrics-swap covers.
+It runs with **zero `node_modules`**, **zero frontend bundler**, and **zero required Python packages** for the core studio. Start in 2 seconds on any laptop in Tier 0 (full WebAudio + SF2 SoundFont DAW, Studio Master Bus DSP, Scale-Lock Piano Roll, 37 instruments, 9 drum kits, 4 instant-play starters, and an AI Producer with open `SKILL.md` production playbooks), then plug in local Apple Silicon or CUDA audio models whenever you want neural band rendering, 6-stem splitting, Lego overdubs, Repaint, and 1-to-1 lyrics-swap covers.
 
 <p align="center">
   <picture>
@@ -40,7 +40,9 @@ One-shot prompt-to-MP3 is a parlor trick. Even when you pin a random seed, every
 
 **Vibe producing treats a song like versioned code:**
 
-- **One Calm Workspace (`Tracks | Piano`):** Switch cleanly between full-height multitrack arrangement and full-height Piano Roll with ghost notes, collapsible track library (`Cmd+B`), and a Nornwave-inspired AI Producer panel (`Cmd+J`). Musician internals (BPM, Key, version history, mix source) stay tucked inside a single Song Settings popover.
+- **Graded `Vibe | Studio` Workspace:** Open in calm **Vibe** mode - a unified multi-layer Energy Wave with draggable section dynamics, tactile instrument tiles with lock/mute, 4 instant-play starters, seamless `Tab` A/B diffing (`Before` vs `vN`), and a Nornwave Producer panel (`Cmd+J`) with collapsible execution traces. Flip to **Studio** mode (`Tracks | Piano | Cover`) whenever you want full multitrack lanes, Master Bus DSP (`Warmth / Space / Glue / Sidechain`), or the Scale-Lock Piano Roll.
+- **Pro Local Browser Sound (Tier 0):** Pure ES-module SF2 SoundFont2 binary parser (`web/studio/soundfont.js`) cached in IndexedDB (`make soundfont` fetches `GeneralUser-GS.sf2` for all 37 instruments + drum kits), routed through a procedural Studio Master Bus (`web/studio/dsp.js` - convolution reverb, tape warmth, glue compression, and kick-to-bass sidechain ducking).
+- **Open Producer Skills + Sub-50ms Self-Critic:** Genre playbooks live as plain `skills/*/SKILL.md` files (`j-rock-anime`, `soviet-post-punk`, `stadium-90s-pop`, `lofi-hiphop`, `parody-cover`, `mixing-mastering`). High-leverage music-theory ops (`apply_chord_progression`, `generate_bassline`, `generate_drum_groove`, `set_section_energy`, `set_bus`, `apply_groove`) cut producer tokens by ~10x, while a deterministic music critic catches semitone clashes, low-end mud, and flat energy arcs before you press Play.
 - **Lock What Works, Rewrite the Rest:** Lock any track verbatim, mute/solo stems, loop sections, and branch or roll back across `v1 -> v2 -> v3` commits.
 - **One-Pass Synced Band -> 6 Stems -> Surgical Overdubs:** Instead of stacking independent generations over bare MIDI (which drifts in timing), Overtone renders the full band in one unified pass locked to your exact notes, auto-splits it into 6 time-locked stems via Demucs, and lets you overdub single parts (`+ Layer`), regenerate spans (`Repaint`), or swap lyrics 1-to-1 (`Cover`) over an already-locked groove.
 
@@ -54,8 +56,8 @@ One-shot prompt-to-MP3 is a parlor trick. Even when you pin a random seed, every
   </picture>
 </p>
 
-- **Zero-Build Browser Studio (`web/`):** Vanilla ES modules, 37 level-matched WebAudio instruments, 9 drum kits, Canvas Piano Roll with ghost notes, offline master WAV renderer, and zero-dependency SMF Type 1 MIDI + ABC exporter.
-- **Compact Song IR & Atomic Producer Patches (`server/prompt.py`):** Compresses multi-layer note arrays into compact tuples (~60% fewer tokens) so the AI Producer applies surgical operations (`transpose`, `scale_time`, `humanize`, `quantize`, `split_layer_by_pitch`, `edit_sections`, `set_lyrics`) without rewriting untouched layers.
+- **Zero-Build Browser Studio (`web/`):** Vanilla ES modules, zero-dep SF2 SoundFont2 parser + IndexedDB cache, Studio Master Bus DSP (`dsp.js`), deterministic music theory & human groove engine (`theory.js`), 37 instruments, 9 drum kits, Scale-Lock Canvas Piano Roll, offline master WAV renderer, and SMF Type 1 MIDI + ABC exporter.
+- **Open Skills, Self-Critic & Compact Song IR (`skills/`, `server/`):** Trigger-matched `skills/*/SKILL.md` production playbooks, sub-10ms deterministic music critic (`server/critic.py`, `web/studio/critic.js`), SSE agent traces, and ~60%-smaller tuple Song IR compaction with atomic musical & surgical ops.
 - **One-Shot GPU Workers (`workers/`):** Demucs (`htdemucs_6s`) and ACE-Step 1.5 XL Base (`lego`, `repaint`, `cover`) run in serialized one-shot processes so VRAM/unified memory returns to zero between jobs.
 - **Local or Two-Machine Opus Streaming:** Run everything on one machine, or keep the lightweight UI on your laptop while streaming Opus-compressed audio (`11-16x` smaller) from a remote Mac Studio or Linux GPU box.
 
@@ -73,6 +75,7 @@ export ANTHROPIC_API_KEY="sk-ant-..."
 # or: export GEMINI_API_KEY="..."
 # or: export OVERTONE_LLM_PROVIDER="claude-cli"  (or "codex-cli")
 
+make soundfont   # Optional (~31 MB): fetches GeneralUser-GS.sf2 for multi-sampled browser playback
 make run
 # Open http://127.0.0.1:23765
 ```
@@ -106,7 +109,7 @@ The UI discovers active capabilities dynamically from `GET /api/vibe/capabilitie
 
 | Tier | Backend | Unlocks | Measured M3 Ultra Speed |
 |---|---|---|---|
-| **Tier 0** | Built-in WebAudio + LLM | Tracks, Piano Roll, 37 synths, 9 drum kits, Git versions, WAV/MIDI/ABC export, AI Producer | Instant |
+| **Tier 0** | Built-in WebAudio + SF2 + LLM | `Vibe \| Studio`, Energy Wave, Tab A/B Diff, SF2 SoundFont + Master Bus DSP, Scale-Lock Piano Roll, `SKILL.md` Producer, Git versions, WAV/MIDI/ABC export | Instant |
 | **Tier 1** | + [ACE Music V1 Flash](https://acemusic.ai/) | Neural melody generation & one-pass full-band renders (4-bit MLX) | ~20s for 40s song (~2x RT) |
 | **Tier 2** | + Demucs `htdemucs_6s` | Automatic 6-stem separation (`Vocals`, `Drums`, `Bass`, `Guitar`, `Piano`, `Other`) | ~3.7s for 52s song |
 | **Tier 3** | + [ACE-Step 1.5 XL Base](https://github.com/ace-step/ACE-Step-1.5) | `+ Layer` (Lego overdubs), `Repaint` span edits, `Cover` (1-to-1 lyrics swap) | ~35-58s (MLX DiT + VAE) |
@@ -118,7 +121,7 @@ The UI discovers active capabilities dynamically from `GET /api/vibe/capabilitie
 make test
 ```
 
-Runs the full zero-dependency JavaScript test suite (`tests/*.mjs`: Song IR surgical ops, SMF Type 1 MIDI export, 37 synths + 9 drum kits, markdown renderer, ABC scoring) and Python server/IR tests (`tests/test_server.py`, `tests/compact_song_ir_test.py`).
+Runs the full zero-dependency JavaScript test suite (`tests/*.mjs`: SF2 parser, Master Bus DSP, music theory & groove, self-critic, 4 starters, Song IR surgical & generative ops, SMF Type 1 MIDI export, 37 instruments + 9 drum kits, markdown renderer, ABC scoring) and Python server/skills/critic/IR tests (`tests/test_server.py`, `tests/test_skills_critic.py`, `tests/compact_song_ir_test.py`).
 
 ## Documentation & Layout
 
@@ -127,9 +130,10 @@ Runs the full zero-dependency JavaScript test suite (`tests/*.mjs`: Song IR surg
 
 ```text
 web/       Zero-build browser studio (index.html, studio/*.js, app.css, fonts/)
-server/    Stdlib HTTP studio server, multi-provider LLM streamer, prompt/IR, audio sidecar
+skills/    Open-source Producer SKILL.md playbooks (genre, cover, mixing)
+server/    Stdlib HTTP studio server, skill loader, self-critic, multi-provider LLM streamer, sidecar
 workers/   One-shot GPU workers (Demucs 6-stem, ACE-Step 1.5 Lego/Repaint/Cover)
-tests/     JavaScript & Python unit and integration test suites
+tests/     JavaScript & Python unit and integration test suites (140 tests)
 docs/      Architecture decisions and backend setup guides
 assets/    Logo, dual-theme architecture diagrams, OpenGraph banner, screenshots
 ```
