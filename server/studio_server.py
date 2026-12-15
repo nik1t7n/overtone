@@ -745,7 +745,7 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
             seconds = round(time.time() - t0, 2)
             self._sse("trace", {"step": f"Producer {'replied' if not failed else 'stopped'} in {seconds}s · "
                                         f"{blocks.emitted} block{'s' if blocks.emitted != 1 else ''}",
-                                "kind": "result", "ok": not failed, "blocks": blocks.emitted})
+                                "kind": "result", "ok": not failed, "blocks": blocks.emitted, "seconds": seconds})
             self._sse("done", {"ok": not failed, "seconds": seconds, "patches": blocks.emitted,
                                "provider": info["provider"], "model": info["model"],
                                "skills": [sk["name"] for sk in active], "critic": review["score"] if review else None})

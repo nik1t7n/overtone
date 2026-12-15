@@ -65,34 +65,110 @@ export function createAssistant(hooks) {
     }
     for (const m of data.messages) log.append(messageEl(m));
     log.scrollTop = log.scrollHeight;
-    renderChips();
   }
 
-  // What the producer did this turn (skills loaded, critic score, timing) as one quiet line that opens to the steps.
+  // Language-adaptive Nornwave thinking trace: turns structured server events into calm, human-readable steps
+  // matching the language of the user's request, with zero engineering jargon (no char counts, ms, or raw keys).
+  const isRu = (text) => /[А-Яа-яЁё]/.test(String(text || ""));
+  const msgIsRu = (m) => (m.lang ? m.lang === "ru" : isRu(m.content));
+  const ruPlural = (n, one, few, many) => {
+    const k = n % 100, d = n % 10;
+    if (k >= 11 && k <= 19) return many;
+    if (d === 1) return one;
+    if (d >= 2 && d <= 4) return few;
+    return many;
+  };
+  const SKILL_NAMES = {
+    "j-rock-anime": { en: "J-Rock / Anime", ru: "J-Rock / Аниме" },
+    "soviet-post-punk": { en: "Post-Punk", ru: "Пост-панк" },
+    "stadium-90s-pop": { en: "90s Stadium Pop", ru: "90s Стадионный поп" },
+    "lofi-hiphop": { en: "Lo-Fi Hip-Hop", ru: "Lo-Fi хип-хоп" },
+    "parody-cover": { en: "Parody & Cover", ru: "Кавер и пародия" },
+    "mixing-mastering": { en: "Mixing & Dynamics", ru: "Сведение и динамика" },
+  };
+  const ISSUE_NAMES = {
+    mud: { en: "low-end mud", ru: "грязь в низах" },
+    clash: { en: "harmonic clash", ru: "диссонанс" },
+    out_of_scale: { en: "off-key notes", ru: "ноты мимо лада" },
+    flat_energy: { en: "flat dynamics", ru: "ровную динамику" },
+    clipping: { en: "headroom risk", ru: "перегруз по громкости" },
+    empty: { en: "empty track", ru: "пустой слой" },
+  };
+  const prettySkill = (name, ru) => SKILL_NAMES[name]?.[ru ? "ru" : "en"] || String(name || "").replace(/[-_]+/g, " ");
+  function humanTraceStep(t, ru, hasSong) {
+    if (t.kind === "skill") {
+      const label = prettySkill(t.name, ru);
+      return ru ? `Ориентир - ${label}` : `Using ${label} playbook`;
+    }
+    if (t.kind === "critic") {
+      const score = t.score;
+      const issues = Array.isArray(t.issues) ? [...new Set(t.issues)] : [];
+      if (score == null) return ru ? "Проверил гармонию и баланс" : "Checked harmony and balance";
+      if (!issues.length) {
+        return ru ? `Проверил гармонию и баланс - чисто (${score}/100)` : `Checked harmony and balance - clean (${score}/100)`;
+      }
+      const names = issues.slice(0, 2).map((k) => ISSUE_NAMES[k]?.[ru ? "ru" : "en"] || k).join(", ");
+      return ru ? `Проверил микс (${score}/100) - заметил ${names}` : `Checked mix (${score}/100) - spotted ${names}`;
+    }
+    if (t.kind === "prompt") {
+      if (ru) return hasSong ? "Продумываю правки аранжировки..." : "Продумываю аранжировку...";
+      return hasSong ? "Composing arrangement updates..." : "Composing arrangement...";
+    }
+    if (t.kind === "result") {
+      const sec = typeof t.seconds === "number" ? (t.seconds < 10 ? t.seconds.toFixed(1) : String(Math.round(t.seconds))) : null;
+      if (t.ok === false) return ru ? "Остановился на ошибке" : "Stopped on error";
+      return ru ? (sec ? `Готово за ${sec}с` : "Готово") : (sec ? `Finished in ${sec}s` : "Finished");
+    }
+    return t.step || "";
+  }
   function traceEl(m) {
+    const ru = msgIsRu(m);
+    const live = Boolean(m.phase);
+    const hasSong = Boolean(hooks.song?.()?.layers?.length);
+    const raw = m.traces || [];
+    const shown = live ? raw : raw.filter((t) => t.kind !== "prompt" && t.kind !== "result");
+    const res = raw.find((t) => t.kind === "result");
+    const secVal = typeof res?.seconds === "number" ? res.seconds : typeof m.seconds === "number" ? m.seconds : null;
+    const sec = secVal != null ? (secVal < 10 ? secVal.toFixed(1) : String(Math.round(secVal))) : null;
+
+    let label;
+    if (live) {
+      const last = raw[raw.length - 1];
+      label = last ? humanTraceStep(last, ru, hasSong) : (ru ? "Думаю..." : "Thinking...");
+    } else if (ru) {
+      label = sec ? `Продумал за ${sec}с` : "Продумал";
+    } else {
+      label = sec ? `Thought for ${sec}s` : "Thought";
+    }
+
+    if (!shown.length) return el("div", `as-trace-solo${live ? " live" : ""}`, label);
     const d = el("details", "as-trace");
     if (m.traceOpen) d.open = true;
     d.ontoggle = () => { m.traceOpen = d.open; };
-    const live = Boolean(m.phase);
-    const skill = m.traces.find((t) => t.kind === "skill");
-    const label = live ? m.traces[m.traces.length - 1].step : `${skill?.name || "Producer"} · ${m.traces.length} ${m.traces.length === 1 ? "step" : "steps"}`;
     const sum = el("summary", live ? "live" : "");
     sum.insertAdjacentHTML("beforeend", ICON.chev);
     sum.append(el("span", "as-trace-label", label));
     const list = el("div", "as-steps");
-    for (const t of m.traces) { const row = el("div", "as-step"); row.append(el("i", "", "✓"), el("span", "", t.step)); list.append(row); }
+    for (const t of shown) {
+      const text = humanTraceStep(t, ru, hasSong);
+      if (!text) continue;
+      const row = el("div", "as-step");
+      row.append(el("i", "", "·"), el("span", "", text));
+      list.append(row);
+    }
     d.append(sum, list);
     return d;
   }
 
   // Nornwave-style collapsible changes footer: one calm single line by default, expands into a quiet left-ruled list.
   function changesEl(m) {
+    const ru = msgIsRu(m);
     const pills = m.pills || [];
     const failed = pills.filter((p) => !p.ok).length;
     const makeVer = () => {
       if (!m.v) return null;
       const v = btn("as-ver-tag", m.v, (e) => { e.preventDefault(); e.stopPropagation(); hooks.checkout(m.v); });
-      v.title = `Open ${m.v} in Vibe`;
+      v.title = ru ? `Открыть ${m.v}` : `Open ${m.v} in Vibe`;
       return v;
     };
     if (!pills.length) {
@@ -113,7 +189,10 @@ export function createAssistant(hooks) {
     d.ontoggle = () => { m.changesOpen = d.open; };
     const sum = el("summary", "as-chg-sum");
     sum.insertAdjacentHTML("beforeend", failed ? ICON.fail : ICON.check);
-    const title = failed ? `${pills.length} changes · ${failed} failed` : `${pills.length} changes`;
+    const countLabel = ru
+      ? `${pills.length} ${ruPlural(pills.length, "изменение", "изменения", "изменений")}`
+      : `${pills.length} changes`;
+    const title = failed ? `${countLabel} · ${failed} ${ru ? "ошиб." : "failed"}` : countLabel;
     sum.append(el("span", "as-chg-title", title));
     sum.insertAdjacentHTML("beforeend", ICON.chev);
     const v = makeVer();
@@ -129,46 +208,13 @@ export function createAssistant(hooks) {
     return d;
   }
 
-  // One calm row of quick prompts above the input; hovering smoothly unfolds the full set (Meridian style).
-  function chipIdeas() {
-    const song = hooks.song?.();
-    const layers = song?.layers || [];
-    if (!layers.length) {
-      return [
-        "Tokyo J-rock anthem",
-        "Dark post-punk night drive",
-        "Rainy lo-fi study beat",
-        "90s stadium funk groove",
-        "Emotional piano ballad",
-      ];
-    }
-    const has = (re) => layers.some((l) => re.test(`${l.role} ${l.instrument} ${l.name}`.toLowerCase()));
-    const missing = !has(/bass/) ? "Add driving bass" : !has(/drum/) ? "Add a tight groove" : !has(/melody|lead|violin|guitar/) ? "Write a soaring lead" : "Tighten the groove";
-    return [
-      "Make chorus explode",
-      "Warmer & intimate",
-      missing,
-      "Add a quiet bridge",
-      "Swap genre, keep melody",
-      "Balance the mix",
-    ];
-  }
-  function renderChips() {
-    const host = $("as-chips"); if (!host) return;
-    const ideas = chipIdeas();
-    if (host.dataset.ideas === ideas.join("|")) { for (const b of host.children) b.disabled = Boolean(streaming); return; }
-    host.dataset.ideas = ideas.join("|");
-    host.replaceChildren(...ideas.map((t) => { const b = btn("as-chip", t, () => send(t)); b.disabled = Boolean(streaming); return b; }));
-  }
-
   function messageEl(m) {
     const wrap = el("div", `as-msg ${m.role === "user" ? "me" : "ai"}`);
     const text = m.role === "user" ? m.content : prose(m.content);
-    if (m.role !== "user" && m.traces?.length) wrap.append(traceEl(m));
+    if (m.role !== "user" && (m.traces?.length || m.phase === "thinking")) wrap.append(traceEl(m));
     if (text && m.role === "user") wrap.append(el("div", "as-text", text));
     else if (text) { const t = el("div", "as-text md"); t.append(renderMarkdown(text, { partial: Boolean(m.phase) })); wrap.append(t); }
     if (m.role !== "user") {
-      if (m.phase === "thinking" && !text) wrap.append(el("div", "as-dots", ""));
       if (m.pills?.length || m.v) wrap.append(changesEl(m));
       if (m.error) wrap.append(el("div", "as-error", m.error));
     }
@@ -189,13 +235,13 @@ export function createAssistant(hooks) {
     if (!isOpen()) setOpen(true, { focus: false });
     input.value = ""; autoSize();
     data.messages.push({ role: "user", content: text, at: Date.now() });
-    const reply = { role: "assistant", content: "", at: Date.now(), pills: [], traces: [], phase: "thinking" };
+    const reply = { role: "assistant", content: "", at: Date.now(), pills: [], traces: [], lang: isRu(text) ? "ru" : "en", phase: "thinking" };
     data.messages.push(reply);
     render();
     const node = log.lastElementChild;
     const update = () => { node.replaceChildren(...messageEl(reply).childNodes); log.scrollTop = log.scrollHeight; };
     const ctrl = new AbortController();
-    streaming = ctrl; setSending(true); tile(); renderChips();
+    streaming = ctrl; setSending(true); tile();
     const t0 = performance.now();
     let chain = Promise.resolve();
     const run = (fn) => { chain = chain.then(fn).catch((e) => { reply.pills.push({ ok: false, text: String(e.message || e) }); }).then(update); };
@@ -220,7 +266,18 @@ export function createAssistant(hooks) {
             if (res.v) reply.v = res.v;
           });
         } else if (event === "trace") {
-          if (payload?.step) { reply.traces.push({ step: String(payload.step), kind: payload.kind || "", name: payload.name || "" }); update(); }
+          if (payload?.step || payload?.kind) {
+            reply.traces.push({
+              step: String(payload.step || ""),
+              kind: payload.kind || "",
+              name: payload.name || "",
+              score: payload.score,
+              issues: payload.issues,
+              ok: payload.ok,
+              seconds: payload.seconds,
+            });
+            update();
+          }
         } else if (event === "error") {
           reply.error = payload.message; update();
         } else if (event === "done") {
@@ -237,7 +294,7 @@ export function createAssistant(hooks) {
       save();
       streaming = null; setSending(false);
       if (!isOpen()) unread = true;
-      tile(); update(); renderChips();
+      tile(); update();
     }
   }
 
@@ -477,5 +534,5 @@ export function createAssistant(hooks) {
     requestAnimationFrame(() => { input.focus(); input.setSelectionRange(input.value.length, input.value.length); });
   }
 
-  return { send, note, setOpen, isOpen, setHint, focusInput, refreshChips: renderChips, startHum: startRecording, humFile: processHum, chooseFile: chooseDrop, newChat, get messages() { return data.messages; } };
+  return { send, note, setOpen, isOpen, setHint, focusInput, refreshChips: () => {}, startHum: startRecording, humFile: processHum, chooseFile: chooseDrop, newChat, get messages() { return data.messages; } };
 }
