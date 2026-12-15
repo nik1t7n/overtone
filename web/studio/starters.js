@@ -53,10 +53,12 @@ const STARTER_DEFS = [
     bus: { warmth: 52, space: 48, glue: 45, sidechain: 15 },
     chords: { intro: "Em C", verse: "Em C G D", pre: "Am C Em D", chorus: "C G D Em" },
     parts: [
-      { id: "post-punk-bass", name: "Melodic Post-Punk Bass", role: "bass", instrument: "rockbass", kind: "bass", style: "post_punk", volume: 0.8 },
-      { id: "chorus-guitar", name: "Chorus Clean Guitar", role: "chords", instrument: "eguitar", kind: "chords", voicing: "arpeggio", octave: 5, volume: 0.6, fx: { chorus: 0.5, reverb: 0.3 } },
+      { id: "post-punk-bass", name: "Melodic Post-Punk Bass", role: "bass", instrument: "rockbass", kind: "bass", style: "post_punk", volume: 0.78, fx: { chorus: 0.35, drive: 0.14 } },
+      { id: "chorus-guitar", name: "Post-Punk Chorus Guitar", role: "chords", instrument: "postpunk_guitar", kind: "chords", voicing: "arpeggio", octave: 4, volume: 0.68, fx: { drive: 0.16, chorus: 0.82, delay: 0.42, reverb: 0.45, tone: 0.52, sustain: 0.86, pan: -0.18 } },
+      { id: "singing-lead", name: "Kino Singing Lead", role: "melody", instrument: "postpunk_guitar", kind: "hook", sections: ["verse", "pre", "chorus"], low: 62, high: 76, volume: 0.66, fx: { drive: 0.22, chorus: 0.76, delay: 0.48, reverb: 0.50, tone: 0.55, sustain: 0.90, pan: 0.22 },
+        cells: rhythmOf([[[0, 1.5], [1.5, 1.0], [2.5, 1.5]], [[0, 2.0], [2.0, 1.0], [3.0, 1.0]]]) },
       { id: "post-punk-drums", name: "Post-Punk Drums", role: "drums", drumKit: "rock", kind: "drums", style: "post_punk", volume: 0.8 },
-      { id: "atmo-pad", name: "Atmospheric Pad", role: "pad", instrument: "juno", kind: "chords", voicing: "pad", octave: 4, volume: 0.42, sections: ["intro", "pre", "chorus"] },
+      { id: "atmo-pad", name: "Atmospheric Pad", role: "pad", instrument: "juno", kind: "chords", voicing: "pad", octave: 4, volume: 0.40, sections: ["intro", "pre", "chorus"] },
     ],
   },
   {

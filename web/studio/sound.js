@@ -6,8 +6,72 @@
 // patch without a bank, is synthesized with warm envelopes, filtered harmonics and levels matched to the piano.
 // Overdrive curves are built once per engine, so a note allocates nodes only. Works on AudioContext and
 // OfflineAudioContext alike (Vibe Export Master renders through the same voices).
-import { MasterBus, BUS_DEFAULTS, makeSafetyCurve, normalizeBus } from "./dsp.js";
+import { MasterBus, BUS_DEFAULTS, makeSafetyCurve, normalizeBus, normalizeFx } from "./dsp.js";
 import { SoundFontBank, GM_PROGRAMS, SF2_INSTRUMENTS } from "./soundfont.js";
+
+// Authentic guitar rigs, natural string ring ("let ring") and singing finger vibrato shared across live playback,
+// Piano Roll preview, Studio multitrack, offline export and the Layer Tone & FX popover.
+export const GUITAR_PROFILES = {
+  postpunk_guitar: {
+    rig: "postpunk", minRelease: 0.95, releaseScale: 2.1,
+    vibrato: { rate: 5.0, depth: 9, delay: 0.22, rise: 0.36 },
+    defaults: { drive: 0.16, chorus: 0.78, delay: 0.40, reverb: 0.42, tone: 0.52, sustain: 0.82 },
+  },
+  eguitar: {
+    rig: "clean", minRelease: 0.85, releaseScale: 1.9,
+    vibrato: { rate: 5.1, depth: 8, delay: 0.24, rise: 0.35 },
+    defaults: { drive: 0.12, chorus: 0.58, delay: 0.30, reverb: 0.34, tone: 0.56, sustain: 0.74 },
+  },
+  jazz_guitar: {
+    rig: "clean", minRelease: 0.92, releaseScale: 2.0,
+    vibrato: { rate: 4.8, depth: 7, delay: 0.25, rise: 0.38 },
+    defaults: { drive: 0.16, chorus: 0.26, delay: 0.24, reverb: 0.32, tone: 0.42, sustain: 0.82 },
+  },
+  steel_guitar: {
+    rig: "acoustic", minRelease: 0.95, releaseScale: 1.9, vibrato: null,
+    defaults: { drive: 0.04, chorus: 0.10, delay: 0.08, reverb: 0.28, tone: 0.54, sustain: 0.78 },
+  },
+  pluck: {
+    rig: "acoustic", minRelease: 0.90, releaseScale: 1.7, vibrato: null,
+    defaults: { drive: 0.02, chorus: 0.06, delay: 0.05, reverb: 0.26, tone: 0.48, sustain: 0.75 },
+  },
+  rock_guitar: {
+    rig: "overdrive", minRelease: 0.68, releaseScale: 1.8,
+    vibrato: { rate: 5.4, depth: 12, delay: 0.20, rise: 0.32 },
+    defaults: { drive: 0.46, chorus: 0.18, delay: 0.28, reverb: 0.32, tone: 0.54, sustain: 0.78 },
+  },
+  metal_guitar: {
+    rig: "metal", minRelease: 0.22, releaseScale: 1.1, vibrato: null,
+    defaults: { drive: 0.72, chorus: 0.12, delay: 0.10, reverb: 0.18, tone: 0.58, sustain: 0.42 },
+  },
+  synth_guitar: {
+    rig: "overdrive", minRelease: 0.50, releaseScale: 1.5,
+    vibrato: { rate: 5.3, depth: 9, delay: 0.22, rise: 0.32 },
+    defaults: { drive: 0.50, chorus: 0.22, delay: 0.24, reverb: 0.28, tone: 0.60, sustain: 0.68 },
+  },
+};
+
+export const GUITAR_PRESETS = [
+  { id: "kino", label: "Kino Chorus", fx: { drive: 0.18, chorus: 0.82, delay: 0.42, reverb: 0.45, tone: 0.52, sustain: 0.86 } },
+  { id: "singing", label: "Singing Lead", fx: { drive: 0.48, chorus: 0.22, delay: 0.34, reverb: 0.36, tone: 0.54, sustain: 0.85 } },
+  { id: "warm", label: "Warm Clean", fx: { drive: 0.12, chorus: 0.28, delay: 0.22, reverb: 0.30, tone: 0.42, sustain: 0.78 } },
+  { id: "shoegaze", label: "Shoegaze", fx: { drive: 0.32, chorus: 0.90, delay: 0.62, reverb: 0.72, tone: 0.48, sustain: 0.92 } },
+  { id: "tight", label: "Dry Tight", fx: { drive: 0.58, chorus: 0.05, delay: 0.04, reverb: 0.12, tone: 0.62, sustain: 0.32 } },
+];
+
+export function effectiveLayerFx(instrumentId, rawFx = {}) {
+  const id = normalizeInstrument(instrumentId);
+  const prof = GUITAR_PROFILES[id];
+  const n = normalizeFx(rawFx);
+  if (!prof) return n;
+  // Detect untouched default FX so every guitar sounds studio-ready out of the box, while any manual/agent edit wins.
+  const untouched = !rawFx || (
+    (n.drive === 0) && (n.chorus === 0) && (n.delay === 0) && (n.reverb === 0)
+    && Math.abs(n.tone - 0.5) < 1e-4 && Math.abs(n.sustain - 0.5) < 1e-4
+  );
+  if (untouched) return { ...n, ...prof.defaults, pan: n.pan };
+  return n;
+}
 
 const SAMPLE_NAMES = ["A1", "C2", "Ds2", "Fs2", "A2", "C3", "Ds3", "Fs3", "A3", "C4", "Ds4", "Fs4", "A4", "C5", "Ds5", "Fs5", "A5", "C6", "Ds6", "Fs6", "A6"];
 const SAMPLE_MIDI = SAMPLE_NAMES.map((_, i) => 33 + i * 3); // A1 = 33
@@ -31,9 +95,12 @@ export const INSTRUMENTS = [
   { id: "organ", label: "Hammond Organ", category: "keys", desc: "Drawbar B3 with rotary", prompt: "warm Hammond B3 organ", preview: [60, 64, 67] },
   { id: "rock_organ", label: "Overdrive Organ", category: "keys", desc: "Crunchy rotary rock B3", prompt: "crunchy overdriven Hammond B3 rock organ with a spinning rotary speaker", preview: [55, 60, 62, 67] },
   // Guitars
-  { id: "pluck", label: "Acoustic Guitar", category: "guitars", desc: "Fingerpicked nylon pluck", prompt: "fingerpicked acoustic guitar", preview: [57, 60, 64] },
-  { id: "eguitar", label: "Dream Guitar", category: "guitars", desc: "Chorus clean electric", prompt: "chorus-drenched clean electric guitar", preview: [57, 64, 69] },
-  { id: "rock_guitar", label: "Overdrive Rock Guitar", category: "guitars", desc: "Crunchy tube amp power chords", prompt: "crunchy overdriven electric rock guitar through a tube amp, alt-rock and J-rock power chords", preview: [52, 59, 64] },
+  { id: "postpunk_guitar", label: "Post-Punk Chorus Guitar", category: "guitars", desc: "Kino / Cure singing JC-120 chorus & echo", prompt: "singing post-punk clean electric guitar with lush Roland JC-120 stereo chorus, analog tape echo and long natural sustain, Viktor Tsoi Kino style", preview: [52, 59, 64, 67] },
+  { id: "eguitar", label: "Dream Guitar", category: "guitars", desc: "Chorus clean electric with warm echo", prompt: "chorus-drenched clean electric guitar with warm tape delay and ringing sustain", preview: [57, 64, 69] },
+  { id: "jazz_guitar", label: "Hollow-Body Guitar", category: "guitars", desc: "Warm velvet neck-pickup singing tone", prompt: "warm hollow-body jazz electric guitar on neck pickup with smooth singing sustain", preview: [57, 60, 64, 69] },
+  { id: "steel_guitar", label: "Steel Acoustic Guitar", category: "guitars", desc: "Bright resonant steel-string folk", prompt: "resonant steel-string acoustic guitar with natural wood body and ringing strings", preview: [52, 59, 64, 68] },
+  { id: "pluck", label: "Nylon Acoustic Guitar", category: "guitars", desc: "Warm fingerpicked nylon strings", prompt: "warm fingerpicked nylon acoustic guitar", preview: [57, 60, 64] },
+  { id: "rock_guitar", label: "Overdrive Lead Guitar", category: "guitars", desc: "Singing tube amp lead & chords", prompt: "singing overdriven electric rock guitar through a warm tube amp with sustain, vibrato and tape echo", preview: [52, 59, 64] },
   { id: "metal_guitar", label: "High-Gain Metal Guitar", category: "guitars", desc: "Tight scooped palm-mute chug", prompt: "tight high-gain distorted metal guitar with palm-muted chugs and a scooped amp tone", preview: [40, 47, 52] },
   { id: "synth_guitar", label: "Electro Rock Guitar", category: "guitars", desc: "Overdrive with a synth saw edge", prompt: "overdriven electric guitar layered with an aggressive synth saw edge, electro rock and cyberpunk anime rock", preview: [52, 59, 64, 71] },
   // Synths
@@ -76,8 +143,12 @@ const ALIAS_MAP = {
   keys: "piano", grand_piano: "piano", acoustic_piano: "piano", soft_piano: "felt",
   electric_piano: "epiano", rhodes: "epiano", ep: "epiano", wurli: "wurlitzer",
   hammond: "organ", b3: "organ", overdrive_organ: "rock_organ", distorted_organ: "rock_organ",
-  guitar: "eguitar", clean_guitar: "eguitar", acoustic_guitar: "pluck", nylon_guitar: "pluck",
-  electric_guitar: "rock_guitar", distortion_guitar: "rock_guitar", distorted_guitar: "rock_guitar",
+  guitar: "eguitar", clean_guitar: "eguitar", clean_electric: "eguitar",
+  post_punk_guitar: "postpunk_guitar", kino_guitar: "postpunk_guitar", kino: "postpunk_guitar", tsoi_guitar: "postpunk_guitar", chorus_guitar: "postpunk_guitar",
+  steel_acoustic: "steel_guitar", acoustic_steel: "steel_guitar", folk_guitar: "steel_guitar",
+  hollow_guitar: "jazz_guitar", warm_guitar: "jazz_guitar", ballad_guitar: "jazz_guitar",
+  acoustic_guitar: "steel_guitar", nylon_guitar: "pluck", classical_guitar: "pluck",
+  electric_guitar: "rock_guitar", lead_guitar: "rock_guitar", distortion_guitar: "rock_guitar", distorted_guitar: "rock_guitar",
   overdrive_guitar: "rock_guitar", overdriven_guitar: "rock_guitar", rock: "rock_guitar",
   heavy_guitar: "metal_guitar", metal: "metal_guitar", high_gain_guitar: "metal_guitar",
   electro_guitar: "synth_guitar", electro_rock_guitar: "synth_guitar", cyber_guitar: "synth_guitar",
@@ -148,7 +219,7 @@ export class SoundEngine {
     this.bus = ctx.createGain(); this.bus.gain.value = 0.8;
     this.tone = ctx.createBiquadFilter(); this.tone.type = "lowpass"; this.tone.Q.value = 0.5;
     // The master bus reuses the engine's shared curves, so no waveshaper ever gets a table built for it alone.
-    this.master = new MasterBus(ctx, ctx.destination, { tapeCurve: this.softClipCurve, safetyCurve: this.safetyCurve });
+    this.master = new MasterBus(ctx, ctx.destination, { tapeCurve: this.softClipCurve, safetyCurve: this.safetyCurve, tubeCurve: this.tubeCurve });
     // Old names stay valid: Vibe routes drums and stems into `comp`, tests check `limiter -> safety -> out`.
     this.comp = this.master.glue; this.limiter = this.master.limiter; this.safety = this.master.safety;
     this.dry = this.master.dry; this.wet = this.master.wet; this.reverb = this.master.reverb;
@@ -181,12 +252,32 @@ export class SoundEngine {
   // Kick hit at `time`: pumps the bass/pad sub-bus by the song's sidechain amount (or `amount`, 0..1).
   triggerSidechain(time, amount = null) { return this.master ? this.master.triggerSidechain(time, amount) : 0; }
 
-  // A mix strip for one layer (pan, drive, chorus, reverb send). Bass and pad instruments enter through the
-  // sidechain sub-bus. Connect a layer's volume gain to `.input`; call `.disconnect()` when the layer goes away.
-  layerChannel(instrumentId, fx = {}) {
+  // A mix strip for one layer (guitar amp/cab rig when applicable, pan, drive, stereo BBD chorus, analog echo, tone,
+  // reverb send). Bass and pad instruments enter through the sidechain sub-bus.
+  layerChannel(instrumentId, fx = {}, { bpm = 120 } = {}) {
     this.ensure();
-    const duck = isDuckable(normalizeInstrument(instrumentId));
-    return this.master.createTrackChannel(fx, { dest: duck ? this.duckBus : this.bus });
+    const id = normalizeInstrument(instrumentId);
+    const duck = isDuckable(id);
+    const prof = GUITAR_PROFILES[id];
+    const eff = effectiveLayerFx(id, fx);
+    const ch = this.master.createTrackChannel(eff, { dest: duck ? this.duckBus : this.bus, rig: prof?.rig || null, bpm });
+    const rawSetFx = ch.setFx;
+    ch.setFx = (nextFx = {}, at = null) => rawSetFx(effectiveLayerFx(id, nextFx), at);
+    return ch;
+  }
+
+  // Cached studio guitar rig for standalone noteOn / Piano Roll / Instrument Preview (when no layerChannel is passed).
+  guitarPreviewRig(id) {
+    const prof = GUITAR_PROFILES[id];
+    if (!prof || !this.master) return null;
+    this.previewRigs ||= new Map();
+    const key = `${id}:${this.ctx ? "live" : "off"}`;
+    let ch = this.previewRigs.get(key);
+    if (!ch) {
+      ch = this.master.createTrackChannel(prof.defaults, { dest: this.bus, rig: prof.rig, bpm: 112 });
+      this.previewRigs.set(key, ch);
+    }
+    return ch.input;
   }
 
   // Load a SoundFont 2 bank (cached in IndexedDB). Resolves true when it is ready; never rejects.
@@ -218,16 +309,30 @@ export class SoundEngine {
 
   // Start a note; returns a release function (atTime). `output` routes it into a node instead of the
   // shared bus (a Vibe layer's volume), which must itself lead into `this.bus`.
-  noteOn(pitch, when = 0, velocity = 0.8, instrumentId = null, output = null) {
+  // Optional `opts.sustain` (0..1) scales natural string ring ("let ring") on guitars.
+  noteOn(pitch, when = 0, velocity = 0.8, instrumentId = null, output = null, opts = null) {
     const ctx = this.ensure();
     const start = Math.max(when, ctx.currentTime);
     const id = normalizeInstrument(instrumentId || this.settings.instrument);
-    const dest = output || (isDuckable(id) ? this.duckBus : this.bus);
+    const prof = GUITAR_PROFILES[id];
     const program = this.soundFontProgram(id);
     if (program != null) {
-      const release = this.soundfont.playNote(ctx, id === "felt" ? this.feltFilter(ctx, dest) : dest, { program, midi: pitch, time: start, vel: velocity });
+      const dest = output || (prof ? this.guitarPreviewRig(id) : null) || (isDuckable(id) ? this.duckBus : this.bus);
+      let minRelease = prof?.minRelease || 0;
+      let releaseScale = prof?.releaseScale || 1;
+      if (prof && opts?.sustain != null && Number.isFinite(opts.sustain)) {
+        const s = Math.max(0, Math.min(1, opts.sustain));
+        minRelease = minRelease * (0.28 + 1.45 * s);
+        releaseScale = releaseScale * (0.45 + 1.2 * s);
+      }
+      const sfDest = id === "felt" ? this.feltFilter(ctx, dest) : dest;
+      const release = this.soundfont.playNote(ctx, sfDest, {
+        program, midi: pitch, time: start, vel: velocity,
+        minRelease, releaseScale, vibrato: prof?.vibrato || null,
+      });
       if (release) return release;
     }
+    const dest = output || (isDuckable(id) ? this.duckBus : this.bus);
     const kind = this.resolveKind(id);
     this.output = dest;
     try { return this[kind](ctx, pitch, start, velocity); } finally { this.output = null; }
@@ -241,8 +346,8 @@ export class SoundEngine {
     return lp;
   }
 
-  note(pitch, when, seconds, velocity = 0.8, instrumentId = null, output = null) {
-    const release = this.noteOn(pitch, when, velocity, instrumentId, output);
+  note(pitch, when, seconds, velocity = 0.8, instrumentId = null, output = null, opts = null) {
+    const release = this.noteOn(pitch, when, velocity, instrumentId, output, opts);
     const start = Math.max(when, this.ctx.currentTime);
     release(start + Math.max(0.06, seconds));
     return release;
@@ -559,6 +664,11 @@ export class SoundEngine {
     for (const o of srcs) o.start(start);
     return this.releaser(ctx, g, srcs, 1.45);
   }
+
+  // Synth fallbacks for the 3 new guitars (when no SoundFont is loaded, they still sound rich & singing).
+  postpunk_guitar(ctx, pitch, start, velocity) { return this.eguitar(ctx, pitch, start, velocity); }
+  jazz_guitar(ctx, pitch, start, velocity) { return this.eguitar(ctx, pitch, start, velocity * 0.95); }
+  steel_guitar(ctx, pitch, start, velocity) { return this.pluck(ctx, pitch, start, velocity); }
 
   harp(ctx, pitch, start, velocity) {
     const f = freq(pitch);

@@ -248,13 +248,14 @@ export function buildChordProgression({ chords, spanStart = 0, spanBeats = 16, v
         break;
       }
       case "arpeggio": {
-        // Up through the chord and an octave, then back down; 16ths when the section drives.
-        const step = e >= 70 ? 0.25 : 0.5;
+        // Natural guitar "let ring" arpeggio: strings ring across consecutive plucks instead of choking staccato.
+        const step = e >= 80 ? 0.5 : 0.5;
         const up = [...upper, upper[0] + 12];
         const cycle = [...up, ...up.slice(1, -1).reverse()];
         for (let t = 0, k = 0; t < beats - 1e-9; t += step, k++) {
           const onBeat = (start + t) % 1 < 1e-9;
-          emit(out, cycle[k % cycle.length], start + t, step * 0.92, vel(e, onBeat ? 4 : -6), s0, end);
+          const ring = Math.min(beats - t, step * 2.4);
+          emit(out, cycle[k % cycle.length], start + t, ring, vel(e, onBeat ? 4 : -5), s0, end);
         }
         if (e >= 40) emit(out, bass, start, beats * 0.96, vel(e, -6), s0, end);
         break;

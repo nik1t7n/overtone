@@ -30,9 +30,29 @@ export function makeTapeCurve(n = 1024, k = 1.6) {
   return c;
 }
 
-let sharedTape = null, sharedSafety = null;
+// Asymmetric tube preamp curve: even + odd harmonics for warm, singing electric guitar bloom.
+export function makeTubeCurve(n = 1024, k = 3.2, bias = 0.14) {
+  const c = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const x = (i * 2) / (n - 1) - 1;
+    c[i] = Math.tanh(k * (x + bias)) - Math.tanh(k * bias);
+  }
+  return c;
+}
+
+let sharedTape = null, sharedTube = null, sharedSafety = null;
 const tapeCurve = () => (sharedTape ||= makeTapeCurve());
+const tubeCurve = () => (sharedTube ||= makeTubeCurve());
 const safetyCurve = () => (sharedSafety ||= makeSafetyCurve());
+
+// Authentic speaker cabinet & acoustic body formant profiles for guitars (eliminates harsh raw GM MIDI fizz).
+export const GUITAR_RIGS = {
+  postpunk: { hp: 105, lp: 4600, peaks: [[230, 0.85, 2.6], [440, 1.0, -2.0], [1650, 0.9, 3.0]], comp: true, tube: true, baseDrive: 0.18 },
+  clean:    { hp: 95,  lp: 5100, peaks: [[210, 0.85, 2.2], [1850, 0.9, 2.4]], comp: true, tube: true, baseDrive: 0.12 },
+  overdrive:{ hp: 115, lp: 3750, peaks: [[260, 0.9, 1.5], [1150, 0.85, 3.4], [2400, 1.0, 2.4]], comp: true, tube: true, baseDrive: 0.48 },
+  metal:    { hp: 120, lp: 4100, peaks: [[130, 0.8, 2.5], [680, 0.9, -4.5], [2700, 1.1, 3.2]], comp: false, tube: true, baseDrive: 0.72 },
+  acoustic: { hp: 85,  lp: 7200, peaks: [[190, 1.0, 2.8], [3200, 0.9, 1.8]], comp: false, tube: false, baseDrive: 0.05 },
+};
 
 // Small-signal gain of a curve at 0, so a drive stage can be made level-neutral.
 function curveSlope(curve) {
@@ -89,10 +109,11 @@ export const busForNode = (node) => (node && typeof node === "object" ? busOfNod
 const ramp = (param, v, t) => { if (param) param.setTargetAtTime(v, t, SMOOTH); };
 
 export class MasterBus {
-  constructor(ctx, destination = ctx.destination, { tapeCurve: tc = null, safetyCurve: sc = null, impulse = "hall" } = {}) {
+  constructor(ctx, destination = ctx.destination, { tapeCurve: tc = null, safetyCurve: sc = null, tubeCurve: tub = null, impulse = "hall" } = {}) {
     this.ctx = ctx;
     this.tapeCurve = tc || tapeCurve();
     this.safetyCurve = sc || safetyCurve();
+    this.tubeCurve = tub || tubeCurve();
     this.tapeSlope = curveSlope(this.tapeCurve);
     this.settings = { ...BUS_DEFAULTS };
 
@@ -166,44 +187,134 @@ export class MasterBus {
     return db;
   }
 
-  // A per-track strip. fx: pan -1..1, reverb/drive/chorus 0..1. opts.duck routes it through the sidechain sub-bus,
-  // opts.dest overrides where it lands. Returns { input, setFx, disconnect }.
-  createTrackChannel(fx = {}, { duck = false, dest = null } = {}) {
+  // A per-track studio channel strip (optional guitar amp/cab rig + dual-voice stereo BBD chorus + warm analog tape
+  // echo + tone tilt + pan + reverb send). Works identically in AudioContext and OfflineAudioContext (Export).
+  createTrackChannel(fx = {}, { duck = false, dest = null, rig = null, bpm = 120 } = {}) {
     const ctx = this.ctx;
+    const spec = typeof rig === "string" ? GUITAR_RIGS[rig] || null : rig;
+    const hasPan = typeof ctx.createStereoPanner === "function";
     const input = ctx.createGain(); input.gain.value = 1;
+    const nodes = [input];
+    let chain = input;
+
+    // Optional optical sustain compressor (evens out guitar pick attack and lifts singing sustain body).
+    if (spec?.comp && typeof ctx.createDynamicsCompressor === "function") {
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -20; comp.knee.value = 14; comp.ratio.value = 3.2;
+      comp.attack.value = 0.012; comp.release.value = 0.22;
+      chain.connect(comp); chain = comp; nodes.push(comp);
+    }
+
     const pre = ctx.createGain();
-    const shaper = ctx.createWaveShaper(); shaper.curve = this.tapeCurve; shaper.oversample = "2x";
+    const curve = spec?.tube ? (this.tubeCurve || tubeCurve()) : this.tapeCurve;
+    const slope = curveSlope(curve);
+    const shaper = ctx.createWaveShaper(); shaper.curve = curve; shaper.oversample = "2x";
     const post = ctx.createGain();
+    chain.connect(pre).connect(shaper).connect(post);
+    chain = post;
+    nodes.push(pre, shaper, post);
+
+    // Optional speaker cabinet / acoustic body formant EQ + live Tone lowpass filter.
+    let toneLp = null;
+    if (spec) {
+      const hp = ctx.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = spec.hp; hp.Q.value = 0.7;
+      chain.connect(hp); chain = hp; nodes.push(hp);
+      for (const [fr, q, gainDb] of spec.peaks) {
+        const pk = ctx.createBiquadFilter(); pk.type = "peaking"; pk.frequency.value = fr; pk.Q.value = q; pk.gain.value = gainDb;
+        chain.connect(pk); chain = pk; nodes.push(pk);
+      }
+      toneLp = ctx.createBiquadFilter(); toneLp.type = "lowpass"; toneLp.frequency.value = spec.lp; toneLp.Q.value = 0.7;
+      chain.connect(toneLp); chain = toneLp; nodes.push(toneLp);
+    } else {
+      toneLp = ctx.createBiquadFilter(); toneLp.type = "lowpass"; toneLp.frequency.value = 16000; toneLp.Q.value = 0.5;
+      chain.connect(toneLp); chain = toneLp; nodes.push(toneLp);
+    }
+
     const dry = ctx.createGain();
-    const chorusDelay = ctx.createDelay(0.05); chorusDelay.delayTime.value = 0.014;
-    const chorusGain = ctx.createGain(); chorusGain.gain.value = 0;
-    const lfo = ctx.createOscillator(); lfo.type = "sine"; lfo.frequency.value = 0.8;
-    const lfoDepth = ctx.createGain(); lfoDepth.gain.value = 0.0035;
-    const panner = typeof ctx.createStereoPanner === "function" ? ctx.createStereoPanner() : null;
-    const mix = panner || ctx.createGain();
+    // True dual-voice stereo BBD chorus (Roland JC-120 / Boss CE-2 shimmer: opposite-phase L/R modulation).
+    const chDelayL = ctx.createDelay(0.05); chDelayL.delayTime.value = 0.011;
+    const chDelayR = ctx.createDelay(0.05); chDelayR.delayTime.value = 0.016;
+    const chGainL = ctx.createGain(); chGainL.gain.value = 0;
+    const chGainR = ctx.createGain(); chGainR.gain.value = 0;
+    const lfoL = ctx.createOscillator(); lfoL.type = "sine"; lfoL.frequency.value = 0.54;
+    const lfoR = ctx.createOscillator(); lfoR.type = "sine"; lfoR.frequency.value = 0.67;
+    const lfoDepthL = ctx.createGain(); lfoDepthL.gain.value = 0.0028;
+    const lfoDepthR = ctx.createGain(); lfoDepthR.gain.value = 0.0032;
+    lfoL.connect(lfoDepthL).connect(chDelayL.delayTime);
+    lfoR.connect(lfoDepthR).connect(chDelayR.delayTime);
+
+    // Warm tempo-aware analog tape echo (lowpass inside feedback loop so repeats stay velvety, never harsh).
+    const spb = 60 / Math.max(40, Math.min(220, Number(bpm) || 120));
+    const echoTimeL = clamp(spb * 0.75, 0.16, 0.48); // dotted-8th feel
+    const echoTimeR = clamp(spb * 0.5, 0.12, 0.36);  // slapback / 8th stereo answer
+    const echoDelayL = ctx.createDelay(0.6); echoDelayL.delayTime.value = echoTimeL;
+    const echoDelayR = ctx.createDelay(0.6); echoDelayR.delayTime.value = echoTimeR;
+    const echoTone = ctx.createBiquadFilter(); echoTone.type = "lowpass"; echoTone.frequency.value = 2300; echoTone.Q.value = 0.6;
+    const echoFb = ctx.createGain(); echoFb.gain.value = 0.28;
+    const echoWetL = ctx.createGain(); echoWetL.gain.value = 0;
+    const echoWetR = ctx.createGain(); echoWetR.gain.value = 0;
+
+    const sum = ctx.createGain(); sum.gain.value = 1;
+    const panner = hasPan ? ctx.createStereoPanner() : null;
+    const mix = panner || sum;
+    if (panner) sum.connect(panner);
     const send = ctx.createGain(); send.gain.value = 0;
-    input.connect(pre).connect(shaper).connect(post);
-    post.connect(dry).connect(mix);
-    post.connect(chorusDelay).connect(chorusGain).connect(mix);
-    lfo.connect(lfoDepth).connect(chorusDelay.delayTime);
+
+    chain.connect(dry).connect(sum);
+    if (hasPan) {
+      const pL = ctx.createStereoPanner(); pL.pan.value = -0.78;
+      const pR = ctx.createStereoPanner(); pR.pan.value = 0.78;
+      chain.connect(chDelayL).connect(chGainL).connect(pL).connect(sum);
+      chain.connect(chDelayR).connect(chGainR).connect(pR).connect(sum);
+      const ePL = ctx.createStereoPanner(); ePL.pan.value = -0.55;
+      const ePR = ctx.createStereoPanner(); ePR.pan.value = 0.55;
+      chain.connect(echoDelayL).connect(echoTone);
+      echoTone.connect(echoWetL).connect(ePL).connect(sum);
+      echoTone.connect(echoDelayR).connect(echoWetR).connect(ePR).connect(sum);
+      echoDelayR.connect(echoFb).connect(echoDelayL);
+      nodes.push(pL, pR, ePL, ePR);
+    } else {
+      chain.connect(chDelayL).connect(chGainL).connect(sum);
+      chain.connect(chDelayR).connect(chGainR).connect(sum);
+      chain.connect(echoDelayL).connect(echoTone);
+      echoTone.connect(echoWetL).connect(sum);
+      echoTone.connect(echoDelayR).connect(echoWetR).connect(sum);
+      echoDelayR.connect(echoFb).connect(echoDelayL);
+    }
+
     mix.connect(dest || (duck ? this.duck : this.input));
-    mix.connect(send).connect(this.reverbIn);
-    lfo.start(ctx.currentTime);
-    const nodes = [input, pre, shaper, post, dry, chorusDelay, chorusGain, lfo, lfoDepth, mix, send];
-    const slope = this.tapeSlope;
+    if (this.reverbIn) mix.connect(send).connect(this.reverbIn);
+    lfoL.start(ctx.currentTime);
+    lfoR.start(ctx.currentTime);
+    nodes.push(dry, chDelayL, chDelayR, chGainL, chGainR, lfoL, lfoR, lfoDepthL, lfoDepthR, echoDelayL, echoDelayR, echoTone, echoFb, echoWetL, echoWetR, sum, send);
+    if (panner) nodes.push(panner);
+
+    const baseLp = spec ? spec.lp : 16000;
+    const baseDrive = spec ? spec.baseDrive : 0;
     const setFx = (f = {}, at = null) => {
       const t = at ?? ctx.currentTime, c = normalizeFx(f);
-      const k = 0.25 + 2.75 * c.drive;
-      ramp(pre.gain, k, t); ramp(post.gain, 1 / (k * slope), t);
-      ramp(chorusGain.gain, 0.6 * c.chorus, t); ramp(dry.gain, 1 - 0.25 * c.chorus, t);
+      const drv = clamp(Math.max(c.drive, baseDrive * 0.55) + c.drive * 0.75, 0, 1);
+      const k = spec?.tube ? (0.35 + 3.4 * drv) : (0.25 + 2.75 * drv);
+      ramp(pre.gain, k, t);
+      ramp(post.gain, 1 / Math.max(0.3, k * slope * (spec?.tube ? 0.78 : 1)), t);
+      ramp(chGainL.gain, 0.52 * c.chorus, t);
+      ramp(chGainR.gain, 0.48 * c.chorus, t);
+      ramp(dry.gain, 1 - 0.22 * c.chorus, t);
+      ramp(echoWetL.gain, 0.42 * c.delay, t);
+      ramp(echoWetR.gain, 0.30 * c.delay, t);
+      ramp(echoFb.gain, c.delay > 0.01 ? (0.18 + 0.32 * c.delay) : 0, t);
+      if (toneLp) {
+        const mult = 2 ** ((c.tone - 0.5) * 2.1); // 0 -> ~0.48x dark warm, 0.5 -> 1x, 1 -> ~2.05x bright chime
+        ramp(toneLp.frequency, clamp(baseLp * mult, 900, 18000), t);
+      }
       if (panner) ramp(panner.pan, c.pan, t);
-      ramp(send.gain, 0.9 * c.reverb, t);
+      ramp(send.gain, 0.95 * c.reverb, t);
       return c;
     };
     setFx(fx, 0);
     let stopped = false;
     const disconnect = () => {
-      if (!stopped) { stopped = true; try { lfo.stop(); } catch {} }
+      if (!stopped) { stopped = true; try { lfoL.stop(); } catch {} try { lfoR.stop(); } catch {} }
       for (const n of nodes) { try { n.disconnect(); } catch {} }
     };
     return { input, setFx, disconnect, nodes };
@@ -216,13 +327,34 @@ export class MasterBus {
   }
 }
 
-// Track FX in canonical ranges: pan -1..1, the rest 0..1. Values above 1 are read as percents.
+// Standalone per-track strip for offline chunk export (identical guitar amp/cab/chorus/echo/tone/pan DSP without MasterBus overhead).
+export function createChannelStrip(ctx, fx = {}, { dest, reverbIn = null, tapeCurve: tc = null, tubeCurve: tub = null, rig = null, bpm = 120 } = {}) {
+  return MasterBus.prototype.createTrackChannel.call(
+    { ctx, tapeCurve: tc || tapeCurve(), tubeCurve: tub || tubeCurve(), input: dest, duck: dest, reverbIn },
+    fx,
+    { dest, rig, bpm },
+  );
+}
+
+// Track FX in canonical ranges: pan -1..1, the rest 0..1 (tone & sustain default to 0.5 neutral). Values > 1 read as %.
 export function normalizeFx(raw) {
   const f = raw && typeof raw === "object" ? raw : {};
-  const unit = (v) => { const x = fin(typeof v === "string" ? Number(v) : v, 0); return clamp(x > 1 ? x / 100 : x, 0, 1); };
+  const unit = (v, def = 0) => {
+    if (v === undefined || v === null || v === "") return def;
+    const x = fin(typeof v === "string" ? Number(v) : v, def);
+    return clamp(x > 1 ? x / 100 : x, 0, 1);
+  };
   let pan = fin(typeof f.pan === "string" ? Number(f.pan) : f.pan, 0);
   if (Math.abs(pan) > 1) pan /= 100;
-  return { pan: clamp(pan, -1, 1), reverb: unit(f.reverb), drive: unit(f.drive), chorus: unit(f.chorus) };
+  return {
+    pan: clamp(pan, -1, 1),
+    reverb: unit(f.reverb, 0),
+    drive: unit(f.drive, 0),
+    chorus: unit(f.chorus, 0),
+    delay: unit(f.delay, 0),
+    tone: unit(f.tone, 0.5),
+    sustain: unit(f.sustain, 0.5),
+  };
 }
 
 export function normalizeBus(raw) {

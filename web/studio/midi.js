@@ -14,7 +14,7 @@ const DRUM_HIT_TICKS = PPQ / 16; // a short, crisp hit: 1/16 of a beat
 // General MIDI program (0-based) for every instrument in studio/sound.js.
 export const GM_PROGRAM_MAP = {
   piano: 0, felt: 0, epiano: 4, wurlitzer: 4, organ: 16, rock_organ: 18,
-  pluck: 24, eguitar: 27, rock_guitar: 29, metal_guitar: 30, synth_guitar: 30,
+  pluck: 24, steel_guitar: 25, jazz_guitar: 26, eguitar: 27, postpunk_guitar: 27, rock_guitar: 29, metal_guitar: 30, synth_guitar: 30,
   juno: 89, lead: 80, poly: 90, supersaw: 81, synthbrass: 62, acid303: 38, hyperlead: 81, fmbell: 10, chiptune: 80,
   sub808: 38, dist808: 38, synthbass: 38, reese: 39, funkbass: 36, rockbass: 34,
   strings: 48, violin: 40, cello: 42, flute: 73, sax: 65, brass: 61, choir: 52,

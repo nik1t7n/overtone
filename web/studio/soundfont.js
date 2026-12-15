@@ -9,7 +9,7 @@
 // General MIDI program (0-based) per sound.js instrument. Same numbers as midi.js GM_PROGRAM_MAP (a test checks it).
 export const GM_PROGRAMS = {
   piano: 0, felt: 0, epiano: 4, wurlitzer: 4, organ: 16, rock_organ: 18,
-  pluck: 24, eguitar: 27, rock_guitar: 29, metal_guitar: 30, synth_guitar: 30,
+  pluck: 24, steel_guitar: 25, jazz_guitar: 26, eguitar: 27, postpunk_guitar: 27, rock_guitar: 29, metal_guitar: 30, synth_guitar: 30,
   juno: 89, lead: 80, poly: 90, supersaw: 81, synthbrass: 62, acid303: 38, hyperlead: 81, fmbell: 10, chiptune: 80,
   sub808: 38, dist808: 38, synthbass: 38, reese: 39, funkbass: 36, rockbass: 34,
   strings: 48, violin: 40, cello: 42, flute: 73, sax: 65, brass: 61, choir: 52,
@@ -19,7 +19,8 @@ export const GM_PROGRAMS = {
 // Acoustic and electric instruments a sampled bank plays better than a synth. Synth-native patches (supersaw, 303,
 // 808s, Reese, chiptune, the synth leads and pads) keep their own engine, which is the reference sound for them.
 export const SF2_INSTRUMENTS = new Set([
-  "piano", "felt", "epiano", "wurlitzer", "organ", "rock_organ", "pluck", "eguitar", "rock_guitar", "metal_guitar",
+  "piano", "felt", "epiano", "wurlitzer", "organ", "rock_organ",
+  "pluck", "steel_guitar", "jazz_guitar", "eguitar", "postpunk_guitar", "rock_guitar", "metal_guitar",
   "funkbass", "rockbass", "strings", "violin", "cello", "flute", "sax", "brass", "choir", "harp", "kalimba", "koto", "marimba",
 ]);
 
@@ -278,7 +279,8 @@ export class SoundFontBank {
   }
 
   // Play one note; returns release(at). vel is 0..1 or 1..127. With dur the release is scheduled at time + dur.
-  playNote(ctx, dest, { program = 0, bank = 0, midi = 60, time = 0, dur = null, vel = 0.8, gain = 0.38 } = {}) {
+  // Optional expressive modifiers: minRelease / releaseScale (for natural guitar "let ring"), vibrato ({ rate, depth, delay, rise }).
+  playNote(ctx, dest, { program = 0, bank = 0, midi = 60, time = 0, dur = null, vel = 0.8, gain = 0.38, minRelease = 0, releaseScale = 1, vibrato = null } = {}) {
     const preset = this.ready ? this.preset(program, bank) : null;
     if (!preset) return null;
     const v = vel > 1 ? Math.min(127, vel) / 127 : Math.max(0, vel);
@@ -286,7 +288,7 @@ export class SoundFontBank {
     const regions = preset.regions.filter((r) => midi >= r.keyLo && midi <= r.keyHi && v127 >= r.velLo && v127 <= r.velHi).slice(0, 4);
     if (!regions.length) return null;
     const t = Math.max(time, ctx.currentTime);
-    const voices = regions.map((r) => this.voice(ctx, dest, r, midi, t, v, gain));
+    const voices = regions.map((r) => this.voice(ctx, dest, r, midi, t, v, gain, vibrato));
     let releasedAt = Infinity;
     const release = (at) => {
       const tr = Math.max(at ?? ctx.currentTime, t, ctx.currentTime);
@@ -295,9 +297,13 @@ export class SoundFontBank {
       for (const x of voices) {
         const p = x.env.gain;
         if (p.cancelAndHoldAtTime) p.cancelAndHoldAtTime(tr); else { p.cancelScheduledValues(tr); p.setValueAtTime(p.value, tr); }
-        const rel = Math.min(3, Math.max(0.03, x.release));
-        p.setTargetAtTime(0, tr, rel / 5);
-        try { x.src.stop(tr + rel + 0.08); } catch {}
+        const baseRel = Math.max(x.release * releaseScale, minRelease);
+        const rel = Math.min(3.2, Math.max(0.03, baseRel));
+        const tau = minRelease > 0 ? rel / 3.2 : rel / 5;
+        p.setTargetAtTime(0, tr, tau);
+        const stopAt = tr + rel + 0.12;
+        try { x.src.stop(stopAt); } catch {}
+        if (x.lfo) { try { x.lfo.stop(stopAt); } catch {} }
         x.src.onended = () => { for (const n of x.nodes) { try { n.disconnect(); } catch {} } };
       }
     };
@@ -305,7 +311,7 @@ export class SoundFontBank {
     return release;
   }
 
-  voice(ctx, dest, r, midi, t, v, gain) {
+  voice(ctx, dest, r, midi, t, v, gain, vibrato = null) {
     const src = ctx.createBufferSource();
     src.buffer = this.bufferFor(ctx, r);
     const semis = ((midi - r.rootKey) * r.scaleTuning) / 100 + r.tune / 100;
@@ -326,11 +332,23 @@ export class SoundFontBank {
     env.gain.setValueAtTime(peak, h1);
     env.gain.setTargetAtTime(peak * r.sustain, h1, Math.max(0.01, Math.min(20, r.decay)) / 4);
     const nodes = [src, lp, env];
+    let lfo = null;
+    if (vibrato && src.detune && typeof ctx.createOscillator === "function") {
+      lfo = ctx.createOscillator(); lfo.type = "sine"; lfo.frequency.value = vibrato.rate || 5.1;
+      const lg = ctx.createGain();
+      const dly = t + (vibrato.delay ?? 0.24), rise = dly + (vibrato.rise ?? 0.35);
+      lg.gain.setValueAtTime(0, t);
+      lg.gain.setValueAtTime(0, dly);
+      lg.gain.linearRampToValueAtTime(vibrato.depth ?? 9, rise);
+      lfo.connect(lg).connect(src.detune);
+      lfo.start(t);
+      nodes.push(lfo, lg);
+    }
     src.connect(lp).connect(env);
     if (r.pan && typeof ctx.createStereoPanner === "function") { const p = ctx.createStereoPanner(); p.pan.value = r.pan; env.connect(p).connect(dest); nodes.push(p); }
     else env.connect(dest);
     src.start(t);
-    return { src, env, nodes, release: r.release };
+    return { src, env, nodes, lfo, release: r.release };
   }
 
   // One drum hit from bank 128; returns the release function or null when the kit or key is missing.

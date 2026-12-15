@@ -695,8 +695,8 @@ export function applyPatch(input, patch) {
           if (!layer) throw new Error("no such layer");
           if (!guard(layer, op)) break;
           const picked = {};
-          for (const k of ["pan", "reverb", "drive", "chorus"]) if (op[k] !== undefined) picked[k] = op[k];
-          if (!Object.keys(picked).length) throw new Error("give pan, reverb, drive or chorus");
+          for (const k of ["pan", "reverb", "drive", "chorus", "delay", "tone", "sustain"]) if (op[k] !== undefined) picked[k] = op[k];
+          if (!Object.keys(picked).length) throw new Error("give pan, reverb, drive, chorus, delay, tone or sustain");
           layer.fx = normalizeFx({ ...layer.fx, ...picked });
           badges.push({ kind: "edit", text: `${layer.name} · fx`, layerId: layer.id });
           applied.push(op); break;

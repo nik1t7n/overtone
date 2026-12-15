@@ -27,15 +27,15 @@ Intro 45 (bass alone or bass plus drums) -> Verse 64 -> Bridge 54 (drop the guit
 {"op":"generate_bassline","layerId":"bass","chords":["Am","F","C","G"],"style":"post_punk","energy":70}
 {"op":"generate_drum_groove","layerId":"drums","style":"post_punk","energy":65}
 {"op":"apply_chord_progression","layerId":"pad","chords":["Am","F","C","G"],"voicing":"pad","octave":4,"energy":40}
-{"op":"set_layer_fx","layerId":"bass","chorus":70,"drive":15}
-{"op":"set_layer_fx","layerId":"gtr","chorus":80,"reverb":45,"pan":-20}
+{"op":"set_layer_fx","layerId":"bass","chorus":45,"drive":15}
+{"op":"set_layer_fx","layerId":"gtr","drive":18,"chorus":82,"delay":44,"reverb":46,"sustain":88,"tone":52,"pan":-18}
 ```
 Bus: `{"op":"set_bus","warmth":55,"space":50,"glue":55,"sidechain":0}`. Keep `apply_groove` swing at 0.
 
 ## Production rules
-- Bass up front, guitar slightly behind and to one side, vocal dry and close.
-- Do not fill space. Silence between guitar notes is the style.
-- Instruments: bass as `bass` with chorus, guitar `eguitar`, drums kit `synthwave` or a dry 80s kit.
+- Bass up front, guitar singing through Roland JC-120 stereo chorus + warm analog tape echo, vocal dry and close.
+- Guitar melodies MUST use connected, singing legato note durations (1 to 2 beats per note, MIDI 52..74, never choppy 1/16th blips) so strings ring and flow like Yuri Kasparyan in "Spokoynaya Noch".
+- Instruments: bass as `rockbass` with chorus, guitar `postpunk_guitar` (or `jazz_guitar` for warmer ballads), drums kit `rock` or `synthwave`.
 
 ## Studio render prompt recipe
 "late 80s Soviet post-punk, Kino style, melodic chorus bass lead, steady LinnDrum drum machine, sparse clean electric guitar with chorus and slapback echo, cold analog synth pad, deadpan baritone vocal, 1987 tape recording, 120 BPM, A minor"

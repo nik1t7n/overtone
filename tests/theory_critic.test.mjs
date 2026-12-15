@@ -217,7 +217,7 @@ test("master bus: chain, settings, sidechain, track channels, no-convolver fallb
   assert.equal(bus.triggerSidechain(1, 50), 3, "amount as a percent");
   const ch = bus.createTrackChannel({ pan: -0.5, reverb: 40, drive: 0.3, chorus: 0.2 }, { duck: true });
   assert.ok(reaches(ch.input, bus.duck) && reaches(ch.input, bus.reverbIn));
-  assert.deepEqual(ch.setFx({ pan: 3 }), { pan: 0.03, reverb: 0, drive: 0, chorus: 0 });
+  assert.deepEqual(ch.setFx({ pan: 3 }), { pan: 0.03, reverb: 0, drive: 0, chorus: 0, delay: 0, tone: 0.5, sustain: 0.5 });
   ch.disconnect();
   assert.ok(!reaches(ch.input, bus.duck));
   assert.ok(ctx.sources.every((s) => s.stopped), "chorus LFO stops with the channel");
@@ -495,14 +495,14 @@ test("normalize: section energy, bus, layer fx and groove with defaults and clam
   const ir = base();
   assert.deepEqual(ir.sections.map((s) => s.energy), [40, 70]);
   assert.deepEqual(ir.bus, BUS_DEFAULTS);
-  assert.deepEqual(L(ir, "lead").fx, { pan: 0, reverb: 0, drive: 0, chorus: 0 });
+  assert.deepEqual(L(ir, "lead").fx, { pan: 0, reverb: 0, drive: 0, chorus: 0, delay: 0, tone: 0.5, sustain: 0.5 });
   assert.deepEqual(L(ir, "lead").groove, { swing: 0, strumMs: 0, humanizeMs: 0 });
-  assert.deepEqual(L(ir, "stem").fx, { pan: 0, reverb: 0, drive: 0, chorus: 0 });
+  assert.deepEqual(L(ir, "stem").fx, { pan: 0, reverb: 0, drive: 0, chorus: 0, delay: 0, tone: 0.5, sustain: 0.5 });
   const odd = normalize({ sections: [{ id: "x", bars: 1, energy: 900 }], bus: { warmth: "55", space: -3, glue: null, sidechain: 1e9 },
-    layers: [{ id: "a", instrument: "piano", fx: { pan: -250, reverb: 35, drive: "0.5", chorus: "x" }, groove: { swing: 40, strumMs: 999, humanizeMs: -4 } }] });
+    layers: [{ id: "a", instrument: "piano", fx: { pan: -250, reverb: 35, drive: "0.5", chorus: "x", delay: 42, tone: 75, sustain: 85 }, groove: { swing: 40, strumMs: 999, humanizeMs: -4 } }] });
   assert.equal(odd.sections[0].energy, 100);
   assert.deepEqual(odd.bus, { warmth: 55, space: 0, glue: 50, sidechain: 100 });
-  assert.deepEqual(odd.layers[0].fx, { pan: -1, reverb: 0.35, drive: 0.5, chorus: 0 });
+  assert.deepEqual(odd.layers[0].fx, { pan: -1, reverb: 0.35, drive: 0.5, chorus: 0, delay: 0.42, tone: 0.75, sustain: 0.85 });
   assert.deepEqual(odd.layers[0].groove, { swing: 0.4, strumMs: 120, humanizeMs: 0 });
   assert.equal(odd.layers[0].swing, 0.4);
   assert.deepEqual(normalize(JSON.parse(JSON.stringify(odd))), odd, "normalize is idempotent");
@@ -529,7 +529,7 @@ test("set_bus and set_layer_fx: merge, clamp, respect locks, reject empty ops", 
   const ir = base();
   const r = run(ir, { op: "set_bus", warmth: 80, sidechain: 150 }, { op: "set_layer_fx", layerId: "lead", pan: -0.4, reverb: 30 }, { op: "set_layer_fx", layerId: "lead", chorus: 0.5 });
   assert.deepEqual(r.ir.bus, { warmth: 80, space: 28, glue: 50, sidechain: 100 });
-  assert.deepEqual(L(r.ir, "lead").fx, { pan: -0.4, reverb: 0.3, drive: 0, chorus: 0.5 });
+  assert.deepEqual(L(r.ir, "lead").fx, { pan: -0.4, reverb: 0.3, drive: 0, chorus: 0.5, delay: 0, tone: 0.5, sustain: 0.5 });
   assert.deepEqual(ir.bus, BUS_DEFAULTS);
   assert.equal(run(ir, { op: "set_bus" }).skipped.length, 1);
   assert.equal(run(ir, { op: "set_layer_fx", layerId: "nope", pan: 1 }).skipped[0].reason, "no such layer");

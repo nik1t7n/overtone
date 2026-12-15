@@ -59,6 +59,11 @@ export function buildUiManifest({
       current: chats.currentTitle || null,
       total: chats.total || 1,
     },
+    layerFx: {
+      controls: ["drive", "chorus", "delay", "reverb", "sustain", "tone", "pan"],
+      guitarVoices: ["postpunk_guitar", "jazz_guitar", "steel_guitar", "eguitar", "rock_guitar", "pluck", "metal_guitar", "synth_guitar"],
+      uiHint: "Hover tile sliders icon or right-click any layer to sculpt Tone & FX live",
+    },
   };
   return ui;
 }

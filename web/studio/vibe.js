@@ -1,8 +1,8 @@
 // Vibe workspace: arrangement of Song IR layers, synchronous multitrack playback (19 instruments + 5 drum
 // kits + Demucs studio stems), git-style versions, the studio render, Lego / Repaint audio layers and the master
 // WAV export. The chat lives in the app-level Assistant (assistant.js), which drives this through the returned API.
-import { sound, SoundEngine, INSTRUMENTS, INSTRUMENT_MAP, INSTRUMENT_CATEGORIES, normalizeInstrument } from "./sound.js";
-import { MasterBus, makeImpulse, normalizeBus } from "./dsp.js";
+import { sound, SoundEngine, INSTRUMENTS, INSTRUMENT_MAP, INSTRUMENT_CATEGORIES, normalizeInstrument, GUITAR_PROFILES, GUITAR_PRESETS, effectiveLayerFx } from "./sound.js";
+import { MasterBus, createChannelStrip, makeImpulse, normalizeBus, normalizeFx } from "./dsp.js";
 import { splitStems, ensureStem, loadedStem, encodeWav, download, stemCapabilities, isStandalone } from "./stems.js";
 import { api } from "./api.js";
 import { fromABC } from "./abc.js";
@@ -33,6 +33,7 @@ const ICON = {
   more: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="3.5" cy="8" r="1.3" fill="currentColor"/><circle cx="8" cy="8" r="1.3" fill="currentColor"/><circle cx="12.5" cy="8" r="1.3" fill="currentColor"/></svg>',
   chev: '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4.2 6.2 8 10l3.8-3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   chevR: '<svg class="vb-exp-arrow" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6.2 4.2 10 8l-3.8 3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  fx: '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="5.5" cy="4.5" r="1.6" fill="var(--surface)" stroke="currentColor" stroke-width="1.35"/><circle cx="10.5" cy="8" r="1.6" fill="var(--surface)" stroke="currentColor" stroke-width="1.35"/><circle cx="6.5" cy="11.5" r="1.6" fill="var(--surface)" stroke="currentColor" stroke-width="1.35"/></svg>',
 };
 
 const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -85,17 +86,17 @@ class MixEngine {
       live.add(l.id);
       let ch = this.channels.get(l.id);
       const drum = isDrums(l), stem = isStem(l);
-      if (ch && (ch.drum !== drum || ch.stem !== stem || (drum && ch.kit !== l.drumKit) || (ch.strip && ch.instrument !== l.instrument))) { this.dropChannel(ch); ch = null; }
+      if (ch && (ch.drum !== drum || ch.stem !== stem || (drum && ch.kit !== l.drumKit) || (ch.strip && (ch.instrument !== l.instrument || ch.bpm !== this.ir.bpm)))) { this.dropChannel(ch); ch = null; }
       if (!ch) {
         if (drum) { const dc = this.drums.channel(l.drumKit, 0); ch = { drum: true, stem: false, kit: l.drumKit, dc, gain: dc.input }; }
         else if (stem) { const g = ctx.createGain(); g.gain.value = 0; g.connect(sound.comp); ch = { drum: false, stem, gain: g }; }
         else {
-          // Note layers play through their own mix strip (pan, drive, chorus, reverb send) into the master bus;
-          // bass and pad instruments enter its sidechain sub-bus, so the kick ducks them.
+          // Note layers play through their own mix strip (guitar amp/cab rig, pan, drive, stereo BBD chorus,
+          // tempo-synced tape echo, tone, reverb send) into the master bus; bass/pads enter via sidechain.
           const g = ctx.createGain(); g.gain.value = 0;
-          const strip = sound.layerChannel(l.instrument, l.fx);
+          const strip = sound.layerChannel(l.instrument, l.fx, { bpm: this.ir.bpm });
           g.connect(strip.input);
-          ch = { drum: false, stem: false, gain: g, strip };
+          ch = { drum: false, stem: false, gain: g, strip, bpm: this.ir.bpm };
         }
         this.channels.set(l.id, ch);
       }
@@ -201,7 +202,8 @@ class MixEngine {
       if (track.drum) this.drums.trigger(ch.dc, ev.drum, when, ev.vel);
       else {
         const end = Math.min(ev.beat + ev.dur, this.range().end);
-        sound.note(ev.pitch, when, Math.max(0.05, (end - ev.beat) * spb * 0.98), ev.vel / 127, layer.instrument, ch.gain);
+        const eff = effectiveLayerFx(layer.instrument, layer.fx);
+        sound.note(ev.pitch, when, Math.max(0.05, (end - ev.beat) * spb * 0.98), ev.vel / 127, layer.instrument, ch.gain, { sustain: eff.sustain });
       }
     }
   }
@@ -674,9 +676,12 @@ export function createVibe(hooks) {
     }
     if (isStem(l) && (l.kind === "repaint" || l.kind === "cover") && caps.stems) bottom.append(btn("vb-mini", "Stems", () => resplit(l)));
     if (!isDrums(l) && !isStem(l)) {
+      const fxBtn = btn(`icon-btn vb-fx-btn${hasCustomFx(l) ? " has-fx" : ""}`, "");
+      fxBtn.innerHTML = ICON.fx; fxBtn.title = "Tone & FX"; fxBtn.setAttribute("aria-label", `${l.name} tone and effects`);
+      fxBtn.onclick = (e) => openFxPopover(l.id, e.currentTarget);
       const ins = btn("icon-btn vb-inspect", ""); ins.innerHTML = ICON.notes; ins.title = "Inspect Notes"; ins.setAttribute("aria-label", "Inspect Notes");
       ins.onclick = () => hooks.openLayerInRoll(structuredClone(l), structuredClone(ir));
-      bottom.append(ins);
+      bottom.append(fxBtn, ins);
     }
     head.append(top, bottom);
     const clip = el("canvas", "vb-clip");
@@ -1183,13 +1188,21 @@ export function createVibe(hooks) {
         const nameEl = el("span", "tile-name");
         main.append(el("span", "tile-dot"), nameEl);
         const acts = el("span", "tile-acts");
+        const fxBtn = btn("tile-fx", ""); fxBtn.innerHTML = ICON.fx;
         const soloBtn = btn("tile-solo", "S");
         const lock = btn("tile-lock", "");
-        acts.append(soloBtn, lock);
+        acts.append(fxBtn, soloBtn, lock);
         t.append(main, acts);
         const id = l.id;
+        fxBtn.onclick = (e) => { e.stopPropagation(); openFxPopover(id, e.currentTarget); };
         soloBtn.onclick = (e) => { e.stopPropagation(); toggleSoloLayer(id, { additive: e.shiftKey }); };
         lock.onclick = (e) => { e.stopPropagation(); editLayer(id, (y) => { y.locked = !y.locked; }); };
+        t.oncontextmenu = (e) => {
+          const x = ir.layers.find((y) => y.id === id);
+          if (!x || isDrums(x) || isStem(x)) return;
+          e.preventDefault();
+          openFxPopover(id, t);
+        };
         t.onclick = (e) => {
           if (e.altKey) { toggleSoloLayer(id, { additive: e.shiftKey }); return; }
           if (e.detail > 1) return;
@@ -1216,24 +1229,32 @@ export function createVibe(hooks) {
       t.classList.toggle("muted", !engine.audible(l));
       t.classList.toggle("solo", Boolean(l.solo));
       t.classList.toggle("locked", Boolean(l.locked));
+      const melodic = !isDrums(l) && !isStem(l);
+      t.classList.toggle("has-fx", melodic && hasCustomFx(l));
       t.setAttribute("aria-pressed", String(!l.muted));
       const instText = isStem(l) ? l.name : layerLabel(l) || l.name;
       const numHint = i < 9 ? ` · ${i + 1}` : "";
       const bodyHint = `${instText}${numHint} · Click mute · 2× edit`;
+      const fxHint = "Tone & FX · amp, chorus, echo";
       const soloHint = l.solo ? "Exit solo · Shift+click multi" : "Solo only this · ⌥Click";
       const lockHint = l.locked ? "Unlock for Producer" : "Lock from Producer";
+      const fxBtn = t.querySelector(".tile-fx");
       const soloBtn = t.querySelector(".tile-solo");
       const lock = t.querySelector(".tile-lock");
+      fxBtn.hidden = !melodic;
       // Avoid clipping CSS tooltips inside a scrollable 11+ track box: use native title there, calm data-tip otherwise.
       if (many) {
         delete mainEl.dataset.tip; delete mainEl.dataset.tipPos; mainEl.title = bodyHint;
+        delete fxBtn.dataset.tip; delete fxBtn.dataset.tipPos; fxBtn.title = fxHint;
         delete soloBtn.dataset.tip; delete soloBtn.dataset.tipPos; soloBtn.title = soloHint;
         delete lock.dataset.tip; delete lock.dataset.tipPos; lock.title = lockHint;
       } else {
         mainEl.title = ""; mainEl.dataset.tip = bodyHint; mainEl.dataset.tipPos = "top";
+        fxBtn.title = ""; fxBtn.dataset.tip = fxHint; fxBtn.dataset.tipPos = "top";
         soloBtn.title = ""; soloBtn.dataset.tip = soloHint; soloBtn.dataset.tipPos = "top";
         lock.title = ""; lock.dataset.tip = lockHint; lock.dataset.tipPos = "top";
       }
+      fxBtn.setAttribute("aria-label", `${l.name} tone and FX`);
       soloBtn.setAttribute("aria-label", l.solo ? `Unsolo ${l.name}` : `Solo ${l.name}`);
       soloBtn.setAttribute("aria-pressed", String(Boolean(l.solo)));
       lock.innerHTML = l.locked ? ICON.lockOn : ICON.lockOff;
@@ -1426,6 +1447,133 @@ export function createVibe(hooks) {
     return setWorking(res.ir, { commit: res.message });
   }
 
+  // ---------- Layer Tone & Guitar Rig popover (full manual parity with Producer's set_layer_fx)
+  const GENERAL_FX_PRESETS = [
+    { id: "warm", label: "Warm", fx: { drive: 0.14, chorus: 0.12, delay: 0.10, reverb: 0.24, tone: 0.42, sustain: 0.62 } },
+    { id: "wide", label: "Wide Chorus", fx: { drive: 0.08, chorus: 0.68, delay: 0.22, reverb: 0.30, tone: 0.54, sustain: 0.68 } },
+    { id: "dreamy", label: "Dreamy", fx: { drive: 0.10, chorus: 0.56, delay: 0.48, reverb: 0.62, tone: 0.46, sustain: 0.85 } },
+    { id: "dry", label: "Dry", fx: { drive: 0, chorus: 0, delay: 0, reverb: 0, tone: 0.52, sustain: 0.50 } },
+  ];
+  function hasCustomFx(l) {
+    if (!l || isDrums(l) || isStem(l) || !l.fx) return false;
+    const f = normalizeFx(l.fx);
+    return f.drive > 0.005 || f.chorus > 0.005 || f.delay > 0.005 || f.reverb > 0.005
+      || Math.abs(f.pan) > 0.005 || Math.abs(f.tone - 0.5) > 0.01 || Math.abs(f.sustain - 0.5) > 0.01;
+  }
+  function openFxPopover(layerId, anchor) {
+    const pop = $("fx-pop");
+    const layer = ir.layers.find((x) => x.id === layerId);
+    if (!pop || !layer || isDrums(layer) || isStem(layer)) return;
+    const renderPop = () => {
+      const l = ir.layers.find((x) => x.id === layerId);
+      if (!l) { try { pop.hidePopover(); } catch {} return; }
+      const instId = normalizeInstrument(l.instrument);
+      const isGuitar = Boolean(GUITAR_PROFILES[instId]);
+      const eff = effectiveLayerFx(instId, l.fx);
+      let live = { ...eff };
+      pop.replaceChildren();
+
+      const head = el("div", "fx-head");
+      const title = el("b", "", l.name);
+      const reset = btn("fx-reset", "Reset", () => {
+        editLayer(layerId, (x) => { x.fx = normalizeFx({}); }, `Reset ${l.name} tone`);
+        renderPop();
+      });
+      head.append(title, reset);
+
+      const sel = el("select", "fx-inst");
+      sel.setAttribute("aria-label", `${l.name} instrument`);
+      for (const cat of INSTRUMENT_CATEGORIES.filter((c) => c.id !== "all")) {
+        const og = document.createElement("optgroup"); og.label = cat.label;
+        for (const inst of INSTRUMENTS.filter((i) => i.category === cat.id)) {
+          const opt = document.createElement("option");
+          opt.value = inst.id; opt.textContent = inst.label;
+          if (inst.id === instId) opt.selected = true;
+          og.append(opt);
+        }
+        sel.append(og);
+      }
+      sel.onchange = () => {
+        const nextInst = sel.value;
+        sound.previewInstrument(nextInst);
+        editLayer(layerId, (x) => { x.instrument = nextInst; }, `Switch ${l.name} to ${INSTRUMENT_MAP[nextInst]?.label || nextInst}`);
+        renderPop();
+      };
+
+      const presets = isGuitar ? GUITAR_PRESETS : GENERAL_FX_PRESETS;
+      const presetRow = el("div", "fx-presets");
+      const matchesPreset = (p) => Object.entries(p.fx).every(([k, v]) => Math.abs((live[k] ?? 0) - v) <= 0.05);
+      const presetBtns = [];
+      const syncPresetMarks = () => presetBtns.forEach(({ b, p }) => b.classList.toggle("is-on", matchesPreset(p)));
+      const sliders = new Map();
+      const applyLive = (nextFx, commitLabel = null) => {
+        live = { ...live, ...nextFx };
+        const cur = ir.layers.find((x) => x.id === layerId);
+        if (cur) {
+          cur.fx = { ...live };
+          engine.channels.get(layerId)?.strip?.setFx(live);
+        }
+        for (const [k, s] of sliders) s.set(live[k]);
+        syncPresetMarks();
+        if (commitLabel) editLayer(layerId, (x) => { x.fx = normalizeFx(live); }, commitLabel);
+      };
+      for (const p of presets) {
+        const b = btn("fx-preset", p.label, () => applyLive(p.fx, `${l.name}: ${p.label}`));
+        presetBtns.push({ b, p });
+        presetRow.append(b);
+      }
+
+      const grid = el("div", "fx-grid");
+      const defs = [
+        { k: "drive", label: "Drive", min: 0, max: 100, fmt: (v) => `${Math.round(v * 100)}%` },
+        { k: "chorus", label: "Chorus", min: 0, max: 100, fmt: (v) => `${Math.round(v * 100)}%` },
+        { k: "delay", label: "Echo", min: 0, max: 100, fmt: (v) => `${Math.round(v * 100)}%` },
+        { k: "reverb", label: "Space", min: 0, max: 100, fmt: (v) => `${Math.round(v * 100)}%` },
+        { k: "sustain", label: "Ring", min: 0, max: 100, fmt: (v) => `${Math.round(v * 100)}%` },
+        { k: "tone", label: "Tone", min: 0, max: 100, fmt: (v) => `${Math.round(v * 100)}%` },
+        { k: "pan", label: "Pan", min: -100, max: 100, fmt: (v) => { const n = Math.round(v * 100); return n === 0 ? "C" : n < 0 ? `L${-n}` : `R${n}`; } },
+      ];
+      for (const d of defs) {
+        const row = el("label", "fx-row");
+        const lbl = el("span", "", d.label);
+        const inp = el("input"); inp.type = "range"; inp.min = String(d.min); inp.max = String(d.max); inp.step = "1";
+        const out = el("output", "", "");
+        const set = (v) => {
+          const pct = Math.round(v * 100);
+          inp.value = String(pct);
+          const norm = ((pct - d.min) / (d.max - d.min)) * 100;
+          inp.style.setProperty("--v", `${norm.toFixed(1)}%`);
+          out.textContent = d.fmt(v);
+        };
+        set(live[d.k]);
+        inp.oninput = () => {
+          leaveAb();
+          const val = Number(inp.value) / 100;
+          live = { ...live, [d.k]: val };
+          set(val);
+          const cur = ir.layers.find((x) => x.id === layerId);
+          if (cur) { cur.fx = { ...live }; engine.channels.get(layerId)?.strip?.setFx(live); }
+          syncPresetMarks();
+        };
+        inp.onchange = () => editLayer(layerId, (x) => { x.fx = normalizeFx(live); }, `${l.name} ${d.label.toLowerCase()}`);
+        sliders.set(d.k, { set });
+        row.append(lbl, inp, out);
+        grid.append(row);
+      }
+      syncPresetMarks();
+      pop.append(head, sel, presetRow, grid);
+    };
+
+    renderPop();
+    try { pop.showPopover(); } catch {}
+    const r = anchor.getBoundingClientRect();
+    const w = pop.offsetWidth || 300, h = pop.offsetHeight || 340;
+    const left = Math.max(12, Math.min(r.left, innerWidth - w - 12));
+    const top = r.bottom + 8 + h <= innerHeight - 12 ? r.bottom + 8 : Math.max(12, r.top - h - 8);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+  }
+
   function openLayerMenu(l, anchor) {
     menu.replaceChildren();
     const item = (label, fn, { locks = false, danger = false } = {}) => {
@@ -1435,6 +1583,7 @@ export function createVibe(hooks) {
       menu.append(b);
     };
     const melodic = !isStem(l) && !isDrums(l);
+    if (melodic) item("Tone & FX...", () => openFxPopover(l.id, anchor));
     if (!isStem(l)) item("Duplicate", () => runOps([{ op: "duplicate_layer", layerId: l.id }], `Duplicate ${l.name}`));
     if (melodic) {
       item("Octave +1", () => runOps([{ op: "transpose", layerId: l.id, semitones: 12 }], `${l.name} up an octave`), { locks: true });
@@ -1933,7 +2082,7 @@ export function createVibe(hooks) {
 
     // Stage A: parallel 4s voice chunks across CPU cores (avoids O(T^2) Chromium BiquadFilter accumulation).
     const activeEnd = Math.max(0.5, L * spb + lead);
-    const CHUNK = 4, CHUNK_TAIL = 2.8;
+    const CHUNK = 4, CHUNK_TAIL = 3.6;
     const nChunks = Math.max(1, Math.ceil(activeEnd / CHUNK));
     const pool = Math.min(6, Math.max(2, (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 4));
     let doneChunks = 0;
@@ -1950,15 +2099,48 @@ export function createVibe(hooks) {
       snd.comp = sum; snd.out = sum; snd.bus = null;
       const dm = groupDrums.length ? new DrumMachine(off, sum) : null;
       const dch = new Map(), lch = new Map();
+      let revIn = null;
+      const ensureRevIn = () => {
+        if (revIn) return revIn;
+        revIn = off.createGain(); revIn.gain.value = 1;
+        if (typeof off.createConvolver === "function") {
+          const conv = off.createConvolver(); conv.buffer = makeImpulse(off, "hall");
+          const wet = off.createGain(); wet.gain.value = 0.45;
+          revIn.connect(conv).connect(wet).connect(sum);
+        }
+        return revIn;
+      };
       for (const d of groupDrums) {
         const k = `${d.kit}:${d.vol}`;
         let ch = dch.get(k); if (!ch) { ch = dm.channel(d.kit, d.vol); dch.set(k, ch); }
         dm.trigger(ch, d.drum, Math.max(0, d.t - cStart), d.vel);
       }
       for (const n of groupNotes) {
-        const k = `${n.inst}:${n.vol}`;
-        let g = lch.get(k); if (!g) { g = off.createGain(); g.gain.value = n.vol; g.connect(sum); lch.set(k, g); }
-        snd.note(n.pitch, Math.max(0, n.t - cStart), n.dur, n.vel, n.inst, g);
+        const instId = normalizeInstrument(n.inst);
+        const eff = effectiveLayerFx(instId, n.fx);
+        const prof = GUITAR_PROFILES[instId];
+        const k = `${instId}:${n.vol}:${eff.pan}:${eff.drive}:${eff.chorus}:${eff.delay}:${eff.reverb}:${eff.tone}`;
+        let g = lch.get(k);
+        if (!g) {
+          g = off.createGain(); g.gain.value = n.vol;
+          const needsStrip = Boolean(prof) || eff.drive > 0.005 || eff.chorus > 0.005 || eff.delay > 0.005
+            || eff.reverb > 0.005 || Math.abs(eff.pan) > 0.005 || Math.abs(eff.tone - 0.5) > 0.01;
+          if (needsStrip) {
+            const strip = createChannelStrip(off, eff, {
+              dest: sum,
+              reverbIn: eff.reverb > 0.005 ? ensureRevIn() : null,
+              tapeCurve: sound.master?.tapeCurve || null,
+              tubeCurve: sound.tubeCurve || null,
+              rig: prof?.rig || null,
+              bpm: ir.bpm,
+            });
+            g.connect(strip.input);
+          } else {
+            g.connect(sum);
+          }
+          lch.set(k, g);
+        }
+        snd.note(n.pitch, Math.max(0, n.t - cStart), n.dur, n.vel, instId, g, { sustain: eff.sustain });
       }
       const buf = await off.startRendering();
       const offIdx = Math.round(cStart * SR);
