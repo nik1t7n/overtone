@@ -78,7 +78,7 @@ Ops, applied in order:
 - {"op":"set_meta", "bpm"?, "key"?, "meter"?, "title"?, "vibeDna"?, "lyrics"?, "sections"?: [{id,name,bars}]}
   sections here only relabels the timeline; notes do not move. To restructure, use edit_sections.
 - {"op":"upsert_layer", "layer": {id, name, role, instrument, drumKit?, volume?, swing?, promptPhrase?, notes?, drumHits?}, "loopBars"?: n}
-  Creates the layer, or updates the fields you give on an existing id. notes/drumHits replace the whole layer content. With loopBars, the notes or hits you give (written from beat 0 / step 0) form a pattern n bars long that is repeated to the end of the song.
+  Creates the layer, or updates the fields you give on an existing id. Always give `name` a clean, human Title Case musical label (e.g. "Studio Drums", "Electric Bass", "Chorus Guitar", "Grand Piano", "Solo Violin"), never raw lowercase ids or shorthand like "gtr" or "keys". notes/drumHits replace the whole layer content. With loopBars, the notes or hits you give (written from beat 0 / step 0) form a pattern n bars long that is repeated to the end of the song.
 - {"op":"patch_section", "layerId", "sectionId", "notes"?, "drumHits"?, "loopBars"?: n}
   Replaces that layer's content inside one section only. Times are relative to the section start. With loopBars the pattern repeats through the section. Use this for drops, fills, a bigger chorus, a sparse intro.
 - {"op":"set_instrument", "layerId", "instrument"?, "drumKit"?}
@@ -108,7 +108,7 @@ Use these for backing chords, basslines and drums, NEVER as the entire piece whe
 - {"op":"set_drum_piece", "layerId", "voice", "kit"?, "tune"?: -12..12, "decay"?: 0.15..2, "punch"?: -1..1, "drive"?: 0..1, "pan"?: -1..1, "volume"?: 0..1.5, "room"?: 0..1, "muted"?, "solo"?, "customSampleId"?, "reset"?: true} sculpt one drum voice; "kit" borrows that voice from another kit (909 kick + rock snare + synthwave clap); reset puts it back on the layer kit.
 - {"op":"set_synth_patch", "layerId", "preset"?, "osc1"?/"osc2"?/"osc3"?: {wave: sine|triangle|sawtooth|square, octave: -3..3, detune: -100..100 cents, level: 0..1}, "unison"?: {voices: 1..8, detune, spread: 0..1}, "filter"?: {type: lowpass|bandpass|highpass, cutoff: 20..20000 Hz, resonance, envAmount}, "ampEnv"?/"filterEnv"?: {attack, decay, sustain, release}, "lfo"?: {rate Hz, depth: 0..1, target: cutoff|pitch|amp}, "setInstrument"?: true} partial fields merge into the layer patch; a new preset starts from its own defaults; setInstrument switches the layer to synth_plugin.
 - {"op":"apply_groove", "layerId"?, "swing"?: 0..1, "strumMs"?: 0..60, "humanizeMs"?: 0..30} layerId omitted = every unlocked layer.
-A layer named in a music op that does not exist yet is created with a fitting instrument; give it a proper instrument afterwards with set_instrument when the catalog has a better one.
+A layer named in a music op that does not exist yet is created with a fitting instrument; pass a clear Title Case `"name"` (e.g. "Chorus Guitar", "Studio Drums") when creating a layer, and give it a proper instrument afterwards with set_instrument when the catalog has a better one.
 
 SKILLS, REFERENCE BREAKDOWNS AND CRITIC
 - <active-skills> (when present) are genre or mixing playbooks picked for this request.

@@ -37,9 +37,10 @@ import time
 import urllib.parse
 
 try:
-    from . import critic, envfile, llm, prompt, references, skills
+    from . import claude_voice, critic, envfile, llm, prompt, references, skills
 except ImportError:  # run as a script: python3 server/studio_server.py
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import claude_voice
     import critic
     import envfile
     import llm
@@ -198,7 +199,8 @@ def export_info():
 
 def capabilities(settings):
     """What the studio can do right now; standalone when no backend answers."""
-    local = {"llm": llm.provider_info(), "soundfont": soundfont_info(), "export": export_info()}
+    local = {"llm": llm.provider_info(), "soundfont": soundfont_info(), "export": export_info(),
+             "voice": claude_voice.voice_info()}
     up = settings.upstream
     if up is None:
         return {**STANDALONE_CAPABILITIES, **local, "mode": "standalone"}
@@ -591,6 +593,9 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
             if self.command == "POST" and path == "/api/references/save":
                 self._save_reference()
                 return
+            if path.startswith("/api/voice/"):
+                self._handle_voice(path)
+                return
             if path.startswith("/api/vibe/deconstruct") and self.settings.upstream_kind != "sidecar":
                 self._drain_body()
                 self._send_json(503, {"error": DECONSTRUCT_NEEDS_SIDECAR, "mode": self._mode_name()})
@@ -792,6 +797,33 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
                 pass
         finally:
             conn.close()
+
+    # ------------------------------------------------------------ Native Claude Voice
+    def _handle_voice(self, path):
+        bridge = claude_voice.bridge()
+        if self.command == "GET" and path == "/api/voice/status":
+            self._send_json(200, bridge.status())
+            return
+        if self.command != "POST":
+            self._send_json(405, {"error": "method not allowed"})
+            return
+        self._drain_body()
+        try:
+            if path == "/api/voice/warm":
+                bridge.warm_async(envfile.REPO_ROOT)
+                self._send_json(200, bridge.status())
+            elif path == "/api/voice/start":
+                self._send_json(200, bridge.start(envfile.REPO_ROOT))
+            elif path == "/api/voice/stop":
+                self._send_json(200, bridge.stop())
+            elif path == "/api/voice/cancel":
+                self._send_json(200, bridge.cancel())
+            else:
+                self._send_json(404, {"error": "unknown voice route"})
+        except claude_voice.VoiceError as e:
+            self._send_json(503, {"error": str(e), "available": False})
+        except Exception as e:
+            self._send_json(500, {"error": f"voice error: {e}"})
 
     # ------------------------------------------------------------ AI Producer SSE
     def _sse(self, event, data):

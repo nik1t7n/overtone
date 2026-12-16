@@ -41,12 +41,27 @@ const ICON = {
   updown: '<svg class="fx-inst-chev" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M4.5 6.2 8 2.8l3.5 3.4M4.5 9.8 8 13.2l3.5-3.4" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   arrowR: '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M3 8h9.5M8.8 4.2 12.6 8l-3.8 3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   fx: '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="5.5" cy="4.5" r="1.6" fill="var(--surface)" stroke="currentColor" stroke-width="1.35"/><circle cx="10.5" cy="8" r="1.6" fill="var(--surface)" stroke="currentColor" stroke-width="1.35"/><circle cx="6.5" cy="11.5" r="1.6" fill="var(--surface)" stroke="currentColor" stroke-width="1.35"/></svg>',
+  headphones: '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3z"/><path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>',
+  grid: '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
+  piano: '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v10M15 4v10M9 14v6M15 14v6"/></svg>',
+  wave: '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12v0M7 8v8M11 5v14M15 8v8M19 10v4"/></svg>',
 };
 
 const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const layerColor = (i) => cssVar(LAYER_VARS[i % LAYER_VARS.length]);
 const layerLabel = (l) => (isDrums(l) ? DRUM_KIT_MAP[l.drumKit]?.label : INSTRUMENT_MAP[l.instrument]?.label) || l.instrument;
 const titleCase = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
+// Upgrade legacy raw lowercase slug names (e.g. "drums", "gtr", "keys") to clear musical labels without touching custom names.
+const displayLayerName = (l) => {
+  const raw = String(l?.name || "").trim();
+  if (!raw) return isDrums(l) ? "Studio Drums" : (layerLabel(l) || "Track");
+  if (raw === l.id && /^[a-z0-9_-]+$/.test(raw)) {
+    if (isDrums(l)) return raw === "drums" ? "Studio Drums" : raw.split(/[-_]+/).map(titleCase).join(" ");
+    if (!isStem(l) && (raw.length <= 4 || raw === l.role)) return layerLabel(l) || titleCase(raw);
+    return raw.split(/[-_]+/).map(titleCase).join(" ");
+  }
+  return raw;
+};
 const fmt = (s) => { s = Math.max(0, Math.round(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 
 // Studio drum samples decode per context; live playback and every offline render chunk load the kits they use first.
@@ -1235,133 +1250,215 @@ export function createVibe(hooks) {
     return true;
   }
 
-  // Tiles: compact, hover-revealed S (solo) + subtle lock. Click mutes, Opt+Click solos, double-click edits in Studio.
+  // Body-level floating tooltip for controls inside scrollable containers (never clipped by overflow-y: auto).
+  const ftipEl = el("div", "vv-ftip");
+  ftipEl.setAttribute("role", "tooltip");
+  document.body.append(ftipEl);
+  let ftipTimer = 0, ftipTarget = null;
+  function hideFtip() { clearTimeout(ftipTimer); ftipTimer = 0; ftipTarget = null; ftipEl.classList.remove("show"); }
+  function showFtip(target) {
+    const text = target?.dataset?.ftip;
+    if (!text) { hideFtip(); return; }
+    ftipEl.textContent = text;
+    ftipEl.classList.add("show");
+    const r = target.getBoundingClientRect();
+    const tw = ftipEl.offsetWidth, th = ftipEl.offsetHeight;
+    const left = Math.max(8, Math.min(r.left + r.width / 2 - tw / 2, innerWidth - tw - 8));
+    const top = r.top - th - 7 >= 8 ? r.top - th - 7 : r.bottom + 7;
+    ftipEl.style.left = `${Math.round(left)}px`;
+    ftipEl.style.top = `${Math.round(top)}px`;
+  }
+  document.addEventListener("pointerover", (e) => {
+    const t = e.target?.closest?.("[data-ftip]");
+    if (!t || t === ftipTarget) return;
+    hideFtip();
+    ftipTarget = t;
+    ftipTimer = setTimeout(() => { if (ftipTarget === t && t.isConnected) showFtip(t); }, 320);
+  });
+  document.addEventListener("pointerout", (e) => {
+    if (!ftipTarget) return;
+    if (!e.relatedTarget || !ftipTarget.contains(e.relatedTarget)) hideFtip();
+  });
+  document.addEventListener("pointerdown", hideFtip, true);
+  window.addEventListener("scroll", hideFtip, true);
+
+  // Channel Rows: fixed-height scrollable list with laser-aligned columns (On/Off, Name, Sound, Volume, Only, Editor, Lock).
   const tileEls = new Map();
   function renderTiles() {
     const host = $("vv-tiles");
-    const many = ir.layers.length > 10;
-    host.classList.toggle("is-many", many);
     const seen = new Set();
-    let soloCount = 0, mutedCount = 0, lockedCount = 0;
+    let soloCount = 0, mutedCount = 0, lockedCount = 0, audibleCount = 0;
+    let firstSoloName = "";
     ir.layers.forEach((l, i) => {
-      if (l.solo) soloCount++;
+      if (l.solo) { soloCount++; if (!firstSoloName) firstSoloName = displayLayerName(l); }
       if (l.muted) mutedCount++;
       if (l.locked) lockedCount++;
+      if (engine.audible(l)) audibleCount++;
       seen.add(l.id);
-      let t = tileEls.get(l.id);
-      if (!t) {
-        t = el("div", "tile"); t.tabIndex = 0; t.setAttribute("role", "button");
-        const main = el("span", "tile-main");
-        const nameEl = el("span", "tile-name");
-        main.append(el("span", "tile-dot"), nameEl);
-        const acts = el("span", "tile-acts");
-        const fxBtn = btn("tile-fx", ""); fxBtn.innerHTML = ICON.fx;
-        const soloBtn = btn("tile-solo", "S");
-        const lock = btn("tile-lock", "");
-        acts.append(fxBtn, soloBtn, lock);
-        t.append(main, acts);
+      let row = tileEls.get(l.id);
+      if (!row) {
+        row = el("div", "vv-row");
+        const sw = btn("ch-sw", ""); sw.setAttribute("role", "switch");
+        const nameWrap = el("div", "ch-name");
+        const nameEl = el("span", "ch-name-text");
+        nameWrap.append(el("span", "ch-dot"), nameEl);
+        const soundBtn = btn("ch-sound", "");
+        soundBtn.innerHTML = `${ICON.fx}<span class="ch-sound-text"></span><span class="ch-fx-dot"></span>`;
+        const volWrap = el("div", "ch-vol-wrap");
+        const vol = el("input", "ch-vol"); vol.type = "range"; vol.min = "0"; vol.max = "100"; vol.step = "1";
+        const volPct = el("span", "ch-vol-pct");
+        volWrap.append(vol, volPct);
+        const onlyBtn = btn("ch-only", "");
+        onlyBtn.innerHTML = `${ICON.headphones}<span>Only</span>`;
+        const editBtn = btn("ch-edit", "");
+        editBtn.innerHTML = `<span class="ch-edit-ic"></span><span class="ch-edit-text"></span>`;
+        const lockBtn = btn("ch-lock", "");
+        row.append(sw, nameWrap, soundBtn, volWrap, onlyBtn, editBtn, lockBtn);
+
         const id = l.id;
-        fxBtn.onclick = (e) => { e.stopPropagation(); openFxPopover(id, e.currentTarget); };
-        soloBtn.onclick = (e) => { e.stopPropagation(); toggleSoloLayer(id, { additive: e.shiftKey }); };
-        lock.onclick = (e) => { e.stopPropagation(); editLayer(id, (y) => { y.locked = !y.locked; }); };
-        t.oncontextmenu = (e) => {
+        sw.onclick = (e) => { e.stopPropagation(); editLayer(id, (y) => { y.muted = !y.muted; if (y.muted && y.solo) y.solo = false; }); };
+        nameWrap.ondblclick = () => {
+          const x = ir.layers.find((y) => y.id === id); if (!x) return;
+          if (isDrums(x)) openDrumRack(id);
+          else if (!isStem(x)) hooks.openLayerInRoll(structuredClone(x), structuredClone(ir));
+          else hooks.showStudio?.();
+        };
+        soundBtn.onclick = (e) => {
+          e.stopPropagation();
+          const x = ir.layers.find((y) => y.id === id); if (!x) return;
+          if (isStem(x)) hooks.showStudio?.();
+          else openFxPopover(id, e.currentTarget);
+        };
+        vol.oninput = () => {
+          leaveAb();
+          const pct = Math.round(Number(vol.value));
+          vol.style.setProperty("--v", `${pct}%`);
+          volPct.textContent = `${pct}%`;
+          volWrap.dataset.ftip = `Volume ${pct}%`;
+          const layer = ir.layers.find((x) => x.id === id);
+          if (!layer) return;
+          layer.volume = pct / 100;
+          engine.setSong(ir);
+        };
+        vol.onchange = () => setWorking(ir, { quiet: true });
+        onlyBtn.onclick = (e) => { e.stopPropagation(); toggleSoloLayer(id, { additive: e.shiftKey }); };
+        editBtn.onclick = (e) => {
+          e.stopPropagation();
+          const x = ir.layers.find((y) => y.id === id); if (!x) return;
+          if (isDrums(x)) openDrumRack(id);
+          else if (!isStem(x)) hooks.openLayerInRoll(structuredClone(x), structuredClone(ir));
+          else hooks.showStudio?.();
+        };
+        lockBtn.onclick = (e) => { e.stopPropagation(); editLayer(id, (y) => { y.locked = !y.locked; }); };
+        row.oncontextmenu = (e) => {
           const x = ir.layers.find((y) => y.id === id);
           if (!x || isStem(x)) return;
           e.preventDefault();
-          openFxPopover(id, t);
+          openFxPopover(id, soundBtn);
         };
-        t.onclick = (e) => {
-          if (e.altKey) { toggleSoloLayer(id, { additive: e.shiftKey }); return; }
-          if (e.detail > 1) return;
-          editLayer(id, (y) => { y.muted = !y.muted; });
-        };
-        t.ondblclick = (e) => {
-          if (e.altKey) return;
-          editLayer(id, (y) => { y.muted = !y.muted; });
-          const x = ir.layers.find((y) => y.id === id); if (!x) return;
-          if (isDrums(x)) openDrumRack(id);
-          else if (!isStem(x)) hooks.openLayerInRoll(structuredClone(x), structuredClone(ir)); else hooks.showStudio?.();
-        };
-        t.onkeydown = (e) => {
-          if (e.target !== t) return;
-          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); editLayer(id, (y) => { y.muted = !y.muted; }); }
-          else if (e.code === "KeyS") { e.preventDefault(); toggleSoloLayer(id, { additive: e.shiftKey }); }
-        };
-        tileEls.set(l.id, t);
+        tileEls.set(l.id, row);
       }
-      t.style.setProperty("--c", `var(${LAYER_VARS[i % LAYER_VARS.length]})`);
-      const mainEl = t.querySelector(".tile-main");
-      const nameEl = t.querySelector(".tile-name");
-      nameEl.textContent = l.name;
-      t.setAttribute("aria-label", l.name);
-      t.classList.toggle("muted", !engine.audible(l));
-      t.classList.toggle("solo", Boolean(l.solo));
-      t.classList.toggle("locked", Boolean(l.locked));
-      const melodic = !isDrums(l) && !isStem(l);
-      t.classList.toggle("has-fx", melodic && hasCustomFx(l));
-      t.setAttribute("aria-pressed", String(!l.muted));
-      const instText = isStem(l) ? l.name : layerLabel(l) || l.name;
-      const numHint = i < 9 ? ` · ${i + 1}` : "";
-      const bodyHint = `${instText}${numHint} · Click mute · 2× edit`;
-      const fxHint = isDrums(l) ? "Kit & Drum Rack" : "Tone, FX Rack & Synth";
-      const soloHint = l.solo ? "Exit solo · Shift+click multi" : "Solo only this · ⌥Click";
-      const lockHint = l.locked ? "Unlock for Producer" : "Lock from Producer";
-      const fxBtn = t.querySelector(".tile-fx");
-      const soloBtn = t.querySelector(".tile-solo");
-      const lock = t.querySelector(".tile-lock");
-      fxBtn.hidden = isStem(l);
-      // Avoid clipping CSS tooltips inside a scrollable 11+ track box: use native title there, calm data-tip otherwise.
-      if (many) {
-        delete mainEl.dataset.tip; delete mainEl.dataset.tipPos; mainEl.title = bodyHint;
-        delete fxBtn.dataset.tip; delete fxBtn.dataset.tipPos; fxBtn.title = fxHint;
-        delete soloBtn.dataset.tip; delete soloBtn.dataset.tipPos; soloBtn.title = soloHint;
-        delete lock.dataset.tip; delete lock.dataset.tipPos; lock.title = lockHint;
-      } else {
-        mainEl.title = ""; mainEl.dataset.tip = bodyHint; mainEl.dataset.tipPos = "top";
-        fxBtn.title = ""; fxBtn.dataset.tip = fxHint; fxBtn.dataset.tipPos = "top";
-        soloBtn.title = ""; soloBtn.dataset.tip = soloHint; soloBtn.dataset.tipPos = "top";
-        lock.title = ""; lock.dataset.tip = lockHint; lock.dataset.tipPos = "top";
-      }
-      fxBtn.setAttribute("aria-label", `${l.name} tone and FX`);
-      soloBtn.setAttribute("aria-label", l.solo ? `Unsolo ${l.name}` : `Solo ${l.name}`);
-      soloBtn.setAttribute("aria-pressed", String(Boolean(l.solo)));
-      lock.innerHTML = l.locked ? ICON.lockOn : ICON.lockOff;
-      lock.setAttribute("aria-label", l.locked ? `Unlock ${l.name}` : `Lock ${l.name}`);
-      lock.setAttribute("aria-pressed", String(Boolean(l.locked)));
-      host.append(t);
-    });
-    for (const [id, t] of tileEls) if (!seen.has(id)) { t.remove(); tileEls.delete(id); }
-    let add = host.querySelector(".tile-add");
-    if (!add) { add = btn("tile-add", "+ Add", () => hooks.focusProducer?.("Add ")); }
-    if (many) { delete add.dataset.tip; delete add.dataset.tipPos; add.title = "Ask Producer to add an instrument"; }
-    else { add.title = ""; add.dataset.tip = "Ask Producer to add an instrument"; add.dataset.tipPos = "top"; }
-    host.append(add);
+      row.style.setProperty("--c", `var(${LAYER_VARS[i % LAYER_VARS.length]})`);
+      const label = displayLayerName(l);
+      const audible = engine.audible(l);
+      const drums = isDrums(l), stem = isStem(l), melodic = !drums && !stem;
+      const customFx = (melodic && (hasCustomFx(l) || l.instrument === "synth_plugin"))
+        || (drums && Object.keys(l.drumPieces || {}).length > 0);
+      row.classList.toggle("muted", !audible);
+      row.classList.toggle("solo", Boolean(l.solo));
+      row.classList.toggle("locked", Boolean(l.locked));
+      row.classList.toggle("has-fx", customFx);
 
-    // Quiet contextual quick-bar above tiles: only shown when solo/mute/locks need 1-click reset or track count is high.
+      const sw = row.querySelector(".ch-sw");
+      sw.classList.toggle("on", !l.muted);
+      sw.setAttribute("aria-checked", String(!l.muted));
+      sw.setAttribute("aria-label", l.muted ? `Turn on ${label}` : `Turn off ${label}`);
+      sw.dataset.ftip = l.muted ? `Turn on ${label}` : `Turn off ${label}`;
+
+      const nameWrap = row.querySelector(".ch-name");
+      const nameEl = row.querySelector(".ch-name-text");
+      nameEl.textContent = label;
+      const numHint = i < 9 ? ` · key ${i + 1}` : "";
+      nameWrap.dataset.ftip = `${label}${numHint}`;
+
+      const soundBtn = row.querySelector(".ch-sound");
+      const soundText = stem ? "Audio Stem" : (layerLabel(l) || label);
+      soundBtn.querySelector(".ch-sound-text").textContent = soundText;
+      soundBtn.classList.toggle("is-stem", stem);
+      soundBtn.setAttribute("aria-label", `${label} tone and FX`);
+      soundBtn.dataset.ftip = stem ? "Audio stem - open in Studio" : drums ? "Change drum kit or open Drum Rack" : "Change instrument, Tone, FX Rack & Synth";
+
+      const volWrap = row.querySelector(".ch-vol-wrap");
+      const vol = row.querySelector(".ch-vol");
+      const volPct = row.querySelector(".ch-vol-pct");
+      const pct = Math.round(Math.max(0, Math.min(1, Number(l.volume ?? 0.8))) * 100);
+      if (document.activeElement !== vol) {
+        vol.value = String(pct);
+        vol.style.setProperty("--v", `${pct}%`);
+        volPct.textContent = `${pct}%`;
+      }
+      vol.setAttribute("aria-label", `${label} volume`);
+      volWrap.dataset.ftip = `Volume ${pct}%`;
+
+      const onlyBtn = row.querySelector(".ch-only");
+      onlyBtn.classList.toggle("active", Boolean(l.solo));
+      onlyBtn.setAttribute("aria-label", l.solo ? `Stop listening only to ${label}` : `Listen only to ${label}`);
+      onlyBtn.setAttribute("aria-pressed", String(Boolean(l.solo)));
+      onlyBtn.dataset.ftip = l.solo ? "Show all instruments (Shift+click for multiple)" : `Listen only to ${label} (Shift+click for multiple)`;
+
+      const editBtn = row.querySelector(".ch-edit");
+      const editText = drums ? "Drum Rack" : stem ? "Studio" : "Notes";
+      const editIcon = drums ? ICON.grid : stem ? ICON.wave : ICON.piano;
+      editBtn.querySelector(".ch-edit-ic").innerHTML = editIcon;
+      editBtn.querySelector(".ch-edit-text").textContent = editText;
+      editBtn.setAttribute("aria-label", drums ? `Open Drum Rack for ${label}` : stem ? `Open ${label} in Studio` : `Edit notes for ${label}`);
+      editBtn.dataset.ftip = drums ? "Open FL Drum Rack step sequencer" : stem ? "Open audio stem in Studio" : "Open notes in Piano Roll";
+
+      const lockBtn = row.querySelector(".ch-lock");
+      lockBtn.innerHTML = l.locked ? ICON.lockOn : ICON.lockOff;
+      lockBtn.classList.toggle("active", Boolean(l.locked));
+      lockBtn.setAttribute("aria-label", l.locked ? `Unlock ${label}` : `Lock ${label}`);
+      lockBtn.setAttribute("aria-pressed", String(Boolean(l.locked)));
+      lockBtn.dataset.ftip = l.locked ? "Locked - Producer will not edit this track" : "Lock to protect from Producer edits";
+
+      host.append(row);
+    });
+    for (const [id, r] of tileEls) if (!seen.has(id)) { r.remove(); tileEls.delete(id); }
+    host.hidden = ir.layers.length === 0;
+
+    // Header bar above the fixed-height scroll container: live count, solo exit, mix resets, and + Add instrument.
     const meta = $("vv-strip-meta");
     if (!meta) return;
-    const showMeta = soloCount > 0 || mutedCount > 0 || lockedCount >= 2 || ir.layers.length >= 7;
-    meta.hidden = !showMeta;
-    if (!showMeta) return;
+    meta.hidden = ir.layers.length === 0;
+    if (ir.layers.length === 0) return;
     meta.replaceChildren();
-    const parts = [`${ir.layers.length} ${ir.layers.length === 1 ? "layer" : "layers"}`];
-    if (soloCount > 0) parts.unshift(`${soloCount} solo`);
-    else if (mutedCount > 0) parts.unshift(`${mutedCount} muted`);
-    meta.append(el("span", "vv-strip-count", parts.join(" · ")), el("span", "grow"));
+    const countLabel = audibleCount === ir.layers.length
+      ? `${ir.layers.length} ${ir.layers.length === 1 ? "instrument" : "instruments"}`
+      : `${audibleCount} of ${ir.layers.length} playing`;
+    meta.append(el("span", "vv-strip-count", countLabel));
     if (soloCount > 0) {
-      const b = btn("vv-strip-act is-solo", "Show all", () => clearSolo());
-      b.dataset.tip = "Clear solo  S"; b.dataset.tipPos = "top";
-      meta.append(b);
-    } else if (mutedCount > 0) {
-      const b = btn("vv-strip-act", "Unmute all", () => resetMix());
-      b.dataset.tip = "Unmute all layers  M"; b.dataset.tipPos = "top";
+      const soloTag = el("span", "vv-solo-pill");
+      const text = soloCount === 1 ? `Listening only to ${firstSoloName}` : `Listening only to ${soloCount} instruments`;
+      soloTag.innerHTML = `${ICON.headphones}<span></span>`;
+      soloTag.querySelector("span").textContent = text;
+      const clearBtn = btn("vv-solo-clear", "Show all", () => clearSolo());
+      soloTag.append(clearBtn);
+      meta.append(soloTag);
+    }
+    meta.append(el("span", "grow"));
+    if (soloCount === 0 && mutedCount > 0) {
+      const b = btn("vv-strip-act", "Turn all on", () => resetMix());
+      b.dataset.ftip = "Turn every instrument back on";
       meta.append(b);
     }
     if (lockedCount >= 2) {
       const b = btn("vv-strip-act", "Unlock all", () => unlockAll());
-      b.dataset.tip = "Unlock every layer for Producer"; b.dataset.tipPos = "top";
+      b.dataset.ftip = "Allow Producer to edit all instruments";
       meta.append(b);
     }
+    const add = btn("vv-strip-add", "+ Add instrument", () => hooks.focusProducer?.("Add "));
+    add.dataset.ftip = "Ask Producer to add a new instrument";
+    meta.append(add);
   }
 
   // ---------- starters: four complete songs that load and play at once, or a blank song
@@ -1971,6 +2068,7 @@ export function createVibe(hooks) {
     const button = $("vb-render") || { disabled: false };
     if (!history.version) setWorking(ir, { commit: "Snapshot for render" });
     const v = history.version;
+    const branch = history.branch;
     const body = { caption: songIrToCaption(ir), score: songIrToAbc(ir), abc: true, music: true, duration: Math.round(Math.min(600, Math.max(10, songSeconds(ir)))), bpm: Math.round(ir.bpm), keyscale: keyToKeyscale(ir.key) };
     if (ir.lyrics.trim()) body.lyrics = ir.lyrics.trim();
     const beats = Number(ir.meter.split("/")[0]);
@@ -1979,7 +2077,7 @@ export function createVibe(hooks) {
     try {
       const reply = await hooks.startRender(body);
       if (!reply) return;
-      history.addRender(v, { id: reply.id, at: Date.now(), status: reply.status || "queued", title: ir.title });
+      history.addRender(v, { id: reply.id, at: Date.now(), status: reply.status || "queued", title: ir.title }, branch);
       followRender(reply.id);
       renderRenderStatus();
     } finally { button.disabled = false; renderTransport(); }
@@ -2051,7 +2149,7 @@ export function createVibe(hooks) {
     if ([2, 3, 4, 6].includes(beats)) body.timesignature = beats;
     const reply = await hooks.startRender(body);
     if (!reply?.id) throw new Error("ACE Music did not start the render");
-    history.addRender(v, { id: reply.id, at: Date.now(), status: reply.status || "queued", title: ir.title });
+    history.addRender(v, { id: reply.id, at: Date.now(), status: reply.status || "queued", title: ir.title }, branch);
     const busy = `band:${reply.id}`;
     extracts.set(busy, "Rendering studio band...");
     pendingLanes.set(busy, { name: "Studio Band", sub: "Rendering full band...", kind: "audio", branch });

@@ -42,20 +42,30 @@ const voiceLabel = (v) => (drumMod.DRUM_VOICE_LABELS || FALLBACK_LABELS)[v] || F
 const kits = () => drumMod.DRUM_KITS || [];
 const kitLabel = (id) => kits().find((k) => k.id === id)?.label || id;
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const titleCase = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
+const cleanLayerName = (l) => {
+  const raw = String(l?.name || "").trim();
+  if (!raw) return "Studio Drums";
+  if (raw === l.id && /^[a-z0-9_-]+$/.test(raw)) return raw === "drums" ? "Studio Drums" : raw.split(/[-_]+/).map(titleCase).join(" ");
+  return raw;
+};
 
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const btn = (cls, text, onclick, tip) => {
   const b = el("button", cls, text); b.type = "button";
   if (onclick) b.onclick = onclick;
-  if (tip) { b.dataset.tip = tip; b.setAttribute("aria-label", tip); }
+  if (tip) { b.dataset.ftip = tip; b.setAttribute("aria-label", tip); }
   return b;
 };
 const SVG = {
   chev: '<svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path d="M4.2 6.2 8 10l3.8-3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   left: '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M9.8 4.2 6 8l3.8 3.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   right: '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6.2 4.2 10 8l-3.8 3.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  back: '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   sliders: '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="5.5" cy="4.5" r="1.6" fill="var(--surface)" stroke="currentColor" stroke-width="1.35"/><circle cx="10.5" cy="8" r="1.6" fill="var(--surface)" stroke="currentColor" stroke-width="1.35"/><circle cx="6.5" cy="11.5" r="1.6" fill="var(--surface)" stroke="currentColor" stroke-width="1.35"/></svg>',
-  close: '<svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><path d="M5.5 5.5l9 9M14.5 5.5l-9 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+  speakerOn: '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>',
+  speakerOff: '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>',
+  headphones: '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3z"/><path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>',
 };
 
 // Mute / solo per piece: any soloed piece silences the unsoloed ones; muted pieces never sound.
@@ -142,16 +152,21 @@ export function createDrumRack(host, ctx) {
     render();
   }
 
-  // ---------- toolbar
+  // ---------- toolbar: strict two-row header (Row 1: Back, Layer, Kit, Sections; Row 2: Bars, Swing, Quick Actions)
   function toolbar() {
     const layer = L();
-    const bar = el("div", "dr-bar");
+    const head = el("div", "dr-head");
 
-    const layerPick = btn("dr-pill dr-layer", "", (e) => openLayerMenu(e.currentTarget));
-    layerPick.append(el("span", "dr-layer-name", layer.name)); layerPick.insertAdjacentHTML("beforeend", SVG.chev);
+    // Row 1: Identity & section navigation (never wraps)
+    const top = el("div", "dr-top");
+    const close = btn("dr-back dr-close", "Tracks", () => ctx.close(), "Back to tracks  Esc");
+    close.insertAdjacentHTML("afterbegin", SVG.back);
+
+    const layerPick = btn("dr-select dr-layer", "", (e) => openLayerMenu(e.currentTarget), "Switch instrument");
+    layerPick.append(el("span", "dr-layer-name", cleanLayerName(layer))); layerPick.insertAdjacentHTML("beforeend", SVG.chev);
     layerPick.setAttribute("aria-haspopup", "menu");
 
-    const kitPick = btn("dr-pill dr-kit", "", (e) => openKitMenu(e.currentTarget, null), "Kit");
+    const kitPick = btn("dr-select dr-kit", "", (e) => openKitMenu(e.currentTarget, null), "Change studio drum kit");
     kitPick.append(el("span", "", kitLabel(layer.drumKit))); kitPick.insertAdjacentHTML("beforeend", SVG.chev);
     kitPick.setAttribute("aria-haspopup", "menu");
 
@@ -162,12 +177,17 @@ export function createDrumRack(host, ctx) {
     for (const s of spanList) {
       const b0 = Math.round(s.start / bpb), b1 = Math.round(s.end / bpb);
       const on = winFrom >= b0 && winFrom < b1;
-      const b = btn(`dr-sec${on ? " on" : ""}`, s.name, () => { st.bar = b0; clampWindow(); render(); });
+      const b = btn(`dr-sectab${on ? " on" : ""}`, s.name, () => { st.bar = b0; clampWindow(); render(); });
       b.setAttribute("aria-pressed", String(on));
       secs.append(b);
     }
     if (spanList.length < 2) secs.hidden = true;
 
+    const help = btn("dr-help", "?", null, "Click or drag: add · Right-click: erase · Drop .wav/.mp3 on a row · Esc: back");
+    top.append(close, el("span", "dr-sep"), layerPick, kitPick, secs, help);
+
+    // Row 2: Bar window, Swing, and Pattern actions (single clean line)
+    const sub = el("div", "dr-sub");
     const nav = el("div", "dr-nav");
     const prev = btn("dr-icon", "", () => { st.bar -= 1; clampWindow(); render(); }, "Previous bar");
     prev.innerHTML = SVG.left; prev.disabled = st.bar <= 0;
@@ -176,14 +196,14 @@ export function createDrumRack(host, ctx) {
     const lbl = el("span", "dr-nav-lbl", st.bars === 2 ? `Bar ${winFrom + 1}-${winTo}` : `Bar ${winFrom + 1}`);
     const span = el("div", "dr-seg");
     for (const n of [1, 2]) {
-      const b = btn(st.bars === n ? "on" : "", String(n), () => { st.bars = n; st.barsPicked = true; clampWindow(); render(); }, n === 1 ? "Show 1 bar" : "Show 2 bars");
+      const b = btn(st.bars === n ? "on" : "", `${n}B`, () => { st.bars = n; st.barsPicked = true; clampWindow(); render(); }, n === 1 ? "Show 1 bar (16 steps)" : "Show 2 bars (32 steps)");
       b.setAttribute("aria-pressed", String(st.bars === n));
       if (n === 2 && songBars() < 2) b.disabled = true;
       span.append(b);
     }
     nav.append(prev, lbl, next, span);
 
-    const swing = el("label", "dr-swing"); swing.dataset.tip = "Swing";
+    const swing = el("label", "dr-swing"); swing.dataset.ftip = "Swing feel on off-beat 16ths";
     const swIn = el("input"); swIn.type = "range"; swIn.min = "0"; swIn.max = "65"; swIn.step = "1";
     const swOut = el("output", "", "");
     const setSw = (pct) => { swIn.value = String(pct); swIn.style.setProperty("--v", `${(pct / 65) * 100}%`); swOut.textContent = `${pct}%`; };
@@ -195,18 +215,15 @@ export function createDrumRack(host, ctx) {
 
     const acts = el("div", "dr-acts");
     acts.append(
-      btn("dr-pill", "Fill", () => addFill(), "Turnaround fill at the end of the view"),
-      btn("dr-pill", "Humanize", () => humanize(), "Subtle velocity and timing feel"),
-      btn("dr-pill", "Copy Bar", () => copyBar(), `Copy bar ${winFrom + 1} to bar ${winFrom + 2}`),
-      btn("dr-pill", "Clear", () => clearView(), "Clear the visible bars"),
+      btn("dr-act", "Fill", () => addFill(), "Add a drum fill at the end of the bar"),
+      btn("dr-act", "Humanize", () => humanize(), "Add natural human velocity and timing"),
+      btn("dr-act", "Copy", () => copyBar(), `Copy bar ${winFrom + 1} into bar ${winFrom + 2}`),
+      btn("dr-act dr-act-danger", "Clear", () => clearView(), "Clear all hits in the visible bars"),
     );
-    const close = btn("dr-pill dr-close", "Tracks", () => ctx.close(), "Back to tracks  Esc");
-    close.insertAdjacentHTML("afterbegin", SVG.close);
 
-    const main = el("div", "dr-bar-main");
-    main.append(layerPick, kitPick, secs, el("span", "grow"), nav, swing, acts);
-    bar.append(main, close);
-    return bar;
+    sub.append(nav, el("span", "dr-sep"), swing, el("span", "grow"), acts);
+    head.append(top, sub);
+    return head;
   }
 
   // ---------- menus
@@ -294,27 +311,63 @@ export function createDrumRack(host, ctx) {
   }
 
   // ---------- grid
+  function beatRuler() {
+    const ruler = el("div", "dr-ruler");
+    const left = el("div", "dr-ruler-left");
+    const pieces = L()?.drumPieces || {};
+    const anyPieceSolo = Object.values(pieces).some((x) => x?.solo);
+    const anyPieceMuted = Object.values(pieces).some((x) => x?.muted);
+    left.append(el("span", "dr-ruler-title", "Sound"));
+    if (anyPieceSolo || anyPieceMuted) {
+      const rst = btn("dr-ruler-reset", "Show all", () => {
+        ctx.edit((x) => { for (const v of RACK_VOICES) if (x.drumPieces?.[v]) writePiece(x, v, { muted: false, solo: false }); });
+        ctx.save(); render();
+      }, "Reset mute and solo on all drum voices");
+      left.append(rst);
+    }
+    const ticks = el("div", "dr-ruler-steps");
+    ticks.style.setProperty("--cols", colTemplate());
+    const spb = stepsPerBar(), s0 = winStart();
+    for (let i = 0; i < winLen(); i++) {
+      const step = s0 + i, inBar = step % spb;
+      if (inBar === 0 && i > 0) ticks.append(el("span", "dr-gap"));
+      const beat = Math.floor(inBar / 4) + 1;
+      const barNum = Math.floor(step / spb) + 1;
+      const text = inBar === 0 ? `${barNum}.1` : inBar % 4 === 0 ? `${beat}` : "";
+      ticks.append(el("span", `dr-tick${inBar === 0 ? " is-bar" : inBar % 4 === 0 ? " is-beat" : ""}`, text));
+    }
+    ruler.append(left, ticks);
+    return ruler;
+  }
+
   function stripFor(voice) {
     const p = piece(voice) || {};
+    const vName = voiceLabel(voice);
     const strip = el("div", "dr-strip");
-    const pad = btn("dr-pad", "", () => { select(voice); auditionFlash(voice, pad); });
-    pad.append(el("span", "dr-dot"), el("span", "dr-vname", voiceLabel(voice)));
-    pad.setAttribute("aria-label", `Play ${voiceLabel(voice)}`);
-    const tog = (key, label, tip) => {
-      const b = btn(`dr-tog ${key}`, label, () => {
-        ctx.edit((x) => writePiece(x, voice, { [key]: !piece(voice)?.[key] }));
-        ctx.save(); render();
-      }, tip);
-      b.setAttribute("aria-pressed", String(Boolean(p[key])));
-      return b;
-    };
+    const pad = btn("dr-pad", "", () => { select(voice); auditionFlash(voice, pad); }, `Preview ${vName}`);
+    pad.append(el("span", "dr-dot"), el("span", "dr-vname", vName));
+
+    const muteBtn = btn(`dr-tog muted${p.muted ? " on" : ""}`, "", () => {
+      ctx.edit((x) => writePiece(x, voice, { muted: !piece(voice)?.muted }));
+      ctx.save(); render();
+    }, p.muted ? `Turn on ${vName}` : `Turn off ${vName}`);
+    muteBtn.innerHTML = p.muted ? SVG.speakerOff : SVG.speakerOn;
+    muteBtn.setAttribute("aria-pressed", String(Boolean(p.muted)));
+
+    const soloBtn = btn(`dr-tog solo${p.solo ? " on" : ""}`, "", () => {
+      ctx.edit((x) => writePiece(x, voice, { solo: !piece(voice)?.solo }));
+      ctx.save(); render();
+    }, p.solo ? `Stop listening only to ${vName}` : `Listen only to ${vName}`);
+    soloBtn.innerHTML = SVG.headphones;
+    soloBtn.setAttribute("aria-pressed", String(Boolean(p.solo)));
+
     const srcText = p.customSampleId ? "WAV" : SHORT_KIT[p.kit] || (p.kit ? kitLabel(p.kit).slice(0, 5) : "Kit");
     const src = btn(`dr-src${p.kit || p.customSampleId ? " is-set" : ""}`, srcText, (e) => openKitMenu(e.currentTarget, voice),
-      p.customSampleId ? "Custom one-shot · drop audio to replace" : p.kit ? `${kitLabel(p.kit)} ${voiceLabel(voice).toLowerCase()} · drop audio here` : "Source kit or drop a one-shot");
+      p.customSampleId ? `Custom sample for ${vName} · drop audio to replace` : p.kit ? `${kitLabel(p.kit)} ${vName.toLowerCase()} · click to change` : `Swap ${vName.toLowerCase()} kit or drop .wav/.mp3`);
     const sculpted = SCULPT.some((d) => p[d.k] != null && p[d.k] !== PIECE_DEFAULTS[d.k]);
-    const sc = btn(`dr-icon dr-sculpt${sculpted ? " is-set" : ""}`, "", () => { st.sculpt = st.sculpt === voice ? null : voice; render(); }, "Sculpt");
+    const sc = btn(`dr-icon dr-sculpt${sculpted ? " is-set" : ""}`, "", () => { st.sculpt = st.sculpt === voice ? null : voice; render(); }, `Sculpt ${vName} tone (Tune, Punch, Drive, Room)`);
     sc.innerHTML = SVG.sliders; sc.setAttribute("aria-pressed", String(st.sculpt === voice));
-    strip.append(pad, tog("muted", "M", "Mute piece"), tog("solo", "S", "Solo piece"), src, sc);
+    strip.append(pad, muteBtn, soloBtn, src, sc);
     return strip;
   }
 
@@ -467,9 +520,15 @@ export function createDrumRack(host, ctx) {
   function laneView() {
     const lane = el("div", "dr-lane");
     const head = el("div", "dr-lane-head");
-    const rollBtn = btn(`dr-pill dr-roll${st.roll ? " on" : ""}`, "Roll", () => { st.roll = !st.roll; render(); }, "Roll mode: clicks cycle 1x-4x");
+    const title = el("div", "dr-lane-title");
+    title.append(el("span", "dr-dot"), el("span", "dr-lane-name", ""));
+    const mode = el("div", "dr-lane-seg");
+    const velBtn = btn(!st.roll ? "on" : "", "Velocity", () => { if (!st.roll) return; st.roll = false; render(); }, "Drag bars to shape hit loudness");
+    const rollBtn = btn(`dr-roll${st.roll ? " on" : ""}`, "Roll", () => { if (st.roll) return; st.roll = true; render(); }, "Click steps to cycle 2x / 3x / 4x trap rolls");
+    velBtn.setAttribute("aria-pressed", String(!st.roll));
     rollBtn.setAttribute("aria-pressed", String(st.roll));
-    head.append(el("span", "dr-dot"), el("span", "dr-lane-name", ""), el("span", "grow"), rollBtn);
+    mode.append(velBtn, rollBtn);
+    head.append(title, mode);
     const body = el("div", "dr-vel");
     body.style.setProperty("--cols", colTemplate());
     velBars = [];
@@ -580,6 +639,7 @@ export function createDrumRack(host, ctx) {
     const grid = el("div", "dr-grid");
     grid.classList.toggle("is-roll", st.roll);
     grid.classList.toggle("is-locked", Boolean(layer.locked));
+    grid.append(beatRuler());
     for (const v of RACK_VOICES) {
       grid.append(gridRow(v, hits));
       if (st.sculpt === v) grid.append(sculptDrawer(v));

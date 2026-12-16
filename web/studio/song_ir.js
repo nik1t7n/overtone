@@ -40,7 +40,7 @@ export function sectionSpans(ir) {
   return ir.sections.map((s) => { const span = { ...s, start: at, end: at + s.bars * bpb, startBar: at / bpb }; at = span.end; return span; });
 }
 
-export function createSong() {
+export function createSong(overrides = null) {
   return normalize({
     id: `song-${Date.now().toString(36)}`,
     title: "Untitled Vibe", bpm: 90, key: "A minor", meter: "4/4",
@@ -52,6 +52,7 @@ export function createSong() {
       { id: "chorus", name: "Chorus", bars: 8 },
     ],
     layers: [],
+    ...(overrides && typeof overrides === "object" ? overrides : {}),
   });
 }
 
@@ -550,7 +551,10 @@ export function applyPatch(input, patch) {
     const raw = kind === "drums"
       ? { role, instrument: "drums", drumKit: DRUM_KIT_MAP[op.drumKit] ? op.drumKit : STYLE_KIT[style] }
       : { role, instrument: op.instrument ? normalizeInstrument(op.instrument) : (kind === "bass" ? BASS_INSTRUMENT : VOICING_INSTRUMENT)[style] };
-    const layer = cleanLayer({ ...raw, id: uniqueId(op.layerId || op.name || role), name: op.name, volume: op.volume }, ir.layers.length);
+    const defaultName = kind === "drums"
+      ? (DRUM_KIT_MAP[raw.drumKit]?.label ? `${DRUM_KIT_MAP[raw.drumKit].label} Drums`.replace(/\s+Drums\s+Drums$/i, " Drums") : "Studio Drums")
+      : (INSTRUMENT_MAP[raw.instrument]?.label || (kind === "bass" ? "Bass" : "Chords"));
+    const layer = cleanLayer({ ...raw, id: uniqueId(op.layerId || op.name || role), name: str(op.name).trim() || defaultName, volume: op.volume }, ir.layers.length);
     ir.layers.push(layer);
     return layer;
   };
@@ -1023,91 +1027,275 @@ function foldBadges(list) {
   return out;
 }
 
-// ---------------------------------------------------------------- history (commits + branches)
+// ---------------------------------------------------------------- history (per-project isolated versions)
 const memoryStorage = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) }; };
+
+function makeBranch(label = "Untitled Vibe", working = null, extra = {}) {
+  return {
+    seq: 0,
+    head: null,
+    currentV: null,
+    from: null,
+    label: str(label, "Untitled Vibe").slice(0, 60),
+    updatedAt: Number(extra.updatedAt) || 0,
+    working: normalize(working || createSong({ title: label && label !== "main" ? label : "Untitled Vibe" })),
+    commits: {},
+    ...extra,
+  };
+}
+
+// Migrate legacy v1 state (one shared global seq + flat commits map) into isolated per-project v1, v2, ... histories.
+function migrateHistoryState(saved) {
+  if (!saved || typeof saved !== "object" || !saved.branches || typeof saved.branches !== "object") {
+    const main = makeBranch("Untitled Vibe");
+    return { schema: 2, branches: { main }, current: { branch: "main", v: null }, working: normalize(clone(main.working)), chat: [] };
+  }
+  const hasV2 = saved.schema === 2 || Object.values(saved.branches).every((b) => b && typeof b === "object" && b.commits && typeof b.commits === "object");
+  if (hasV2) {
+    const branches = {};
+    for (const [id, raw] of Object.entries(saved.branches)) {
+      if (!raw || typeof raw !== "object") continue;
+      const commits = raw.commits && typeof raw.commits === "object" ? raw.commits : {};
+      let maxN = Number(raw.seq) || 0;
+      for (const c of Object.values(commits)) if (c && Number(c.n) > maxN) maxN = Number(c.n);
+      const head = raw.head && commits[raw.head] ? raw.head : null;
+      const currentV = raw.currentV && commits[raw.currentV] ? raw.currentV : head;
+      const label = str(raw.label, id === "main" ? "Untitled Vibe" : id).slice(0, 60);
+      const baseIr = raw.working || (currentV ? commits[currentV]?.ir : null) || (head ? commits[head]?.ir : null);
+      branches[id] = {
+        seq: maxN,
+        head,
+        currentV,
+        from: raw.from || null,
+        label,
+        updatedAt: Number(raw.updatedAt) || Number(commits[head]?.at) || 0,
+        working: normalize(baseIr ? clone(baseIr) : createSong({ title: label !== "main" ? label : "Untitled Vibe" })),
+        commits,
+      };
+    }
+    if (!Object.keys(branches).length) branches.main = makeBranch("Untitled Vibe");
+    const curBranch = saved.current?.branch && branches[saved.current.branch] ? saved.current.branch : Object.keys(branches)[0];
+    const b = branches[curBranch];
+    const curV = saved.current?.v && b.commits[saved.current.v] ? saved.current.v : b.currentV;
+    b.currentV = curV || null;
+    const working = normalize(saved.working || b.working);
+    b.working = normalize(clone(working));
+    return { schema: 2, branches, current: { branch: curBranch, v: curV || null }, working, chat: Array.isArray(saved.chat) ? saved.chat : [] };
+  }
+
+  // Legacy v1 -> v2 migration: each branch gets its own clean v1..vK sequence with zero cross-project sharing.
+  const legacyCommits = saved.commits && typeof saved.commits === "object" ? saved.commits : {};
+  const branches = {};
+  const idMaps = {}; // branchId -> Map<oldV, newV>
+  for (const [id, raw] of Object.entries(saved.branches)) {
+    if (!raw || typeof raw !== "object") continue;
+    const chain = [];
+    const seen = new Set();
+    for (let ov = raw.head; ov && !seen.has(ov); ov = legacyCommits[ov]?.parent) {
+      seen.add(ov);
+      const c = legacyCommits[ov];
+      if (!c) break;
+      chain.unshift(c);
+    }
+    const commits = {};
+    const map = new Map();
+    let prev = null;
+    chain.forEach((oldC, idx) => {
+      const n = idx + 1;
+      const nv = `v${n}`;
+      map.set(oldC.v, nv);
+      commits[nv] = { ...clone(oldC), v: nv, n, branch: id, parent: prev, ir: normalize(clone(oldC.ir)) };
+      prev = nv;
+    });
+    idMaps[id] = map;
+    const head = prev;
+    const label = str(raw.label, id === "main" ? "Untitled Vibe" : id).slice(0, 60);
+    const headIr = head ? commits[head].ir : null;
+    branches[id] = {
+      seq: chain.length,
+      head,
+      currentV: head,
+      from: null,
+      label,
+      updatedAt: Number(raw.updatedAt) || Number(commits[head]?.at) || 0,
+      working: normalize(headIr ? clone(headIr) : createSong({ title: label !== "main" ? label : "Untitled Vibe" })),
+      commits,
+    };
+  }
+  if (!Object.keys(branches).length) branches.main = makeBranch("Untitled Vibe");
+  const curBranch = saved.current?.branch && branches[saved.current.branch] ? saved.current.branch : Object.keys(branches)[0];
+  const b = branches[curBranch];
+  const mappedV = saved.current?.v ? idMaps[curBranch]?.get(saved.current.v) : null;
+  const curV = mappedV && b.commits[mappedV] ? mappedV : b.head;
+  b.currentV = curV || null;
+  const working = normalize(saved.working || b.working);
+  b.working = normalize(clone(working));
+  return { schema: 2, branches, current: { branch: curBranch, v: curV || null }, working, chat: Array.isArray(saved.chat) ? saved.chat : [] };
+}
 
 export class VibeHistory {
   constructor(storage = globalThis.localStorage || memoryStorage(), key = STORAGE_KEY) {
     this.storage = storage; this.key = key;
     let saved = null;
     try { saved = JSON.parse(storage.getItem(key) || "null"); } catch {}
-    this.s = saved && saved.commits && saved.branches ? saved : { seq: 0, commits: {}, branches: { main: { head: null, from: null } }, current: { branch: "main", v: null }, working: createSong(), chat: [] };
-    this.s.working = normalize(this.s.working);
-    if (!Array.isArray(this.s.chat)) this.s.chat = [];
+    const wasLegacy = Boolean(saved && saved.schema !== 2 && saved.commits && saved.branches);
+    this.s = migrateHistoryState(saved);
+    if (wasLegacy) this.save();
+  }
+
+  _branch(id = this.branch) {
+    if (!this.s.branches[id]) this.s.branches[id] = makeBranch(id === "main" ? "Untitled Vibe" : id);
+    return this.s.branches[id];
   }
 
   save() {
+    const b = this._branch();
+    b.working = normalize(clone(this.s.working));
+    b.currentV = this.s.current.v;
     try { this.storage.setItem(this.key, JSON.stringify(this.s)); }
-    catch { this.prune(Math.floor(Object.keys(this.s.commits).length / 2)); try { this.storage.setItem(this.key, JSON.stringify(this.s)); } catch {} }
+    catch {
+      for (const id of Object.keys(this.s.branches)) {
+        const n = Object.keys(this.s.branches[id].commits).length;
+        if (n > 2) this.prune(Math.floor(n / 2), id);
+      }
+      try { this.storage.setItem(this.key, JSON.stringify(this.s)); } catch {}
+    }
   }
 
   get working() { return this.s.working; }
-  set working(ir) { this.s.working = normalize(ir); }
+  set working(ir) {
+    const norm = normalize(ir);
+    this.s.working = norm;
+    this._branch().working = normalize(clone(norm));
+  }
   get branch() { return this.s.current.branch; }
   get version() { return this.s.current.v; }
   get branches() { return Object.keys(this.s.branches); }
   get chat() { return this.s.chat; }
-  commitOf(v) { return this.s.commits[v] || null; }
+  commitOf(v, branch = this.branch) {
+    if (!v) return null;
+    return this.s.branches[branch]?.commits?.[v] || null;
+  }
   isHead() { return this.s.current.v === this.s.branches[this.branch]?.head; }
 
-  // Commits reachable from a branch head, oldest first (a fork shows the main commits it grew from).
+  // Commits strictly within one project, oldest first.
   log(branch = this.branch) {
+    const b = this.s.branches[branch];
+    if (!b) return [];
     const out = [];
-    for (let v = this.s.branches[branch]?.head; v; v = this.s.commits[v]?.parent) { const c = this.s.commits[v]; if (!c) break; out.unshift(c); }
+    const seen = new Set();
+    for (let v = b.head; v && !seen.has(v); v = b.commits[v]?.parent) {
+      seen.add(v);
+      const c = b.commits[v];
+      if (!c) break;
+      out.unshift(c);
+    }
     return out;
   }
 
-  // Commit a new version. Committing on top of an older version appends from head if requested, else forks.
+  // Commit a new version strictly inside the active project (its own v1, v2, v3... counter).
   commit(ir, message, extra = {}) {
     if (this.s.current.v && !this.isHead() && !extra.onHead) this.fork({ silent: true });
-    const n = ++this.s.seq;
+    const b = this._branch();
+    const n = ++b.seq;
     const v = `v${n}`;
-    const parent = extra.onHead ? (this.s.branches[this.branch]?.head || this.s.current.v) : this.s.current.v;
+    const parent = extra.onHead ? (b.head || this.s.current.v) : this.s.current.v;
     const { onHead, ...restExtra } = extra;
     const norm = normalize(clone(ir));
-    const c = { v, n, branch: this.branch, parent, message: str(message, "Update").slice(0, 140), at: Date.now(), ir: norm, renders: [], ...restExtra };
-    this.s.commits[v] = c;
-    this.s.branches[this.branch].head = v;
-    this.s.branches[this.branch].updatedAt = c.at;
-    if (norm.title && norm.title !== "Untitled Vibe") this.s.branches[this.branch].label = norm.title.slice(0, 60);
+    const c = { v, n, branch: this.branch, parent: parent && b.commits[parent] ? parent : null, message: str(message, "Update").slice(0, 140), at: Date.now(), ir: norm, renders: [], ...restExtra };
+    b.commits[v] = c;
+    b.head = v;
+    b.currentV = v;
+    b.updatedAt = c.at;
+    if (norm.title && norm.title !== "Untitled Vibe") b.label = norm.title.slice(0, 60);
     this.s.current.v = v;
     this.s.working = normalize(clone(norm));
-    if (Object.keys(this.s.commits).length > MAX_COMMITS) this.prune(Object.keys(this.s.commits).length - MAX_COMMITS);
+    b.working = normalize(clone(norm));
+    if (Object.keys(b.commits).length > MAX_COMMITS) this.prune(Object.keys(b.commits).length - MAX_COMMITS, this.branch);
     this.save();
     return c;
   }
 
+  // Switch project or checkout a specific version strictly inside that project (never leaks commits across projects).
   checkout(branch, v) {
+    const prevId = this.branch;
+    const prev = this.s.branches[prevId];
+    if (prev) {
+      prev.working = normalize(clone(this.s.working));
+      prev.currentV = this.s.current.v;
+    }
     if (!this.s.branches[branch]) branch = Object.keys(this.s.branches)[0] || "main";
-    const b = this.s.branches[branch];
-    const target = v && this.s.commits[v] ? v : b?.head;
+    const b = this._branch(branch);
+    const explicit = Boolean(v && b.commits[v]);
+    const target = explicit ? v : (b.currentV && b.commits[b.currentV] ? b.currentV : b.head);
     this.s.current = { branch, v: target || null };
-    if (target) this.s.working = normalize(clone(this.s.commits[target].ir));
-    else this.s.working = createSong({ title: b?.label && b.label !== "main" ? b.label : "Untitled Vibe" });
+    b.currentV = target || null;
+    if (explicit) {
+      this.s.working = normalize(clone(b.commits[target].ir));
+    } else if (target && b.commits[target]) {
+      this.s.working = normalize(clone(branch === prevId ? b.commits[target].ir : (b.working || b.commits[target].ir)));
+    } else {
+      this.s.working = normalize(clone(b.working || createSong({ title: b.label && b.label !== "main" ? b.label : "Untitled Vibe" })));
+    }
+    b.working = normalize(clone(this.s.working));
     this.save();
     return this.s.current;
   }
 
+  // Fork into an independent project carrying a deep-copied, self-contained v1..vK history up to current.v.
   fork({ silent = false, label = null } = {}) {
+    const src = this._branch();
     let i = 1;
     while (this.s.branches[`fork-${i}`]) i++;
     const name = `fork-${i}`;
     const curTitle = this.s.working?.title || this.branchLabel(this.branch);
-    this.s.branches[name] = { head: this.s.current.v, from: this.s.current.v, label: str(label || `${curTitle} Copy`).slice(0, 60), updatedAt: Date.now() };
-    this.s.current = { branch: name, v: this.s.current.v };
+    const chain = [];
+    const seen = new Set();
+    for (let ov = this.s.current.v; ov && !seen.has(ov); ov = src.commits[ov]?.parent) {
+      seen.add(ov);
+      const c = src.commits[ov];
+      if (!c) break;
+      chain.unshift(c);
+    }
+    const commits = {};
+    let prev = null;
+    chain.forEach((oldC, idx) => {
+      const n = idx + 1;
+      const nv = `v${n}`;
+      commits[nv] = { ...clone(oldC), v: nv, n, branch: name, parent: prev };
+      prev = nv;
+    });
+    const newTitle = str(label || `${curTitle} Copy`).slice(0, 60);
+    this.s.branches[name] = {
+      seq: chain.length,
+      head: prev,
+      currentV: prev,
+      from: prev,
+      label: newTitle,
+      updatedAt: Date.now(),
+      working: normalize(clone(this.s.working)),
+      commits,
+    };
+    this.s.current = { branch: name, v: prev };
     if (!silent) this.save();
     return name;
   }
 
-  // A separate saved song/project in the left sidebar: clean empty history, human title.
+  // A separate saved song/project in the left sidebar: completely isolated empty v1.. history, human title.
   newBranch(label) {
+    const prev = this.s.branches[this.branch];
+    if (prev) {
+      prev.working = normalize(clone(this.s.working));
+      prev.currentV = this.s.current.v;
+    }
     let i = 1;
     while (this.s.branches[`track-${i}`]) i++;
     const name = `track-${i}`;
     const title = str(label, "Untitled Vibe").slice(0, 60);
-    this.s.branches[name] = { head: null, from: null, label: title, updatedAt: Date.now() };
+    const song = createSong({ title });
+    this.s.branches[name] = makeBranch(title, song, { updatedAt: Date.now() });
     this.s.current = { branch: name, v: null };
-    this.s.working = createSong({ title });
+    this.s.working = normalize(clone(song));
     this.save();
     return name;
   }
@@ -1116,9 +1304,9 @@ export class VibeHistory {
   projects() {
     const out = [];
     for (const [id, b] of Object.entries(this.s.branches)) {
-      const head = b.head ? this.s.commits[b.head] : null;
+      const head = b.head ? b.commits[b.head] : null;
       const active = id === this.branch;
-      const ir = active ? this.s.working : head?.ir || null;
+      const ir = active ? this.s.working : (b.working || head?.ir || null);
       const rawLabel = b.label && b.label !== "main" ? b.label : "";
       const title = (ir?.title && ir.title !== "Untitled Vibe" ? ir.title : "") || rawLabel || ir?.title || "Untitled Song";
       const versions = this.log(id);
@@ -1131,7 +1319,7 @@ export class VibeHistory {
         layerCount: ir?.layers?.length || 0,
         versionCount: versions.length,
         headV: b.head || null,
-        currentV: active ? this.version : (b.head || null),
+        currentV: active ? this.version : (b.currentV || b.head || null),
         updatedAt,
         active,
       });
@@ -1146,7 +1334,8 @@ export class VibeHistory {
     if (!clean) return false;
     b.label = clean;
     b.updatedAt = Date.now();
-    if (b.head && this.s.commits[b.head]?.ir) this.s.commits[b.head].ir.title = clean;
+    if (b.head && b.commits[b.head]?.ir) b.commits[b.head].ir.title = clean;
+    if (b.working) b.working.title = clean;
     if (id === this.branch) this.s.working.title = clean;
     this.save();
     return true;
@@ -1154,8 +1343,8 @@ export class VibeHistory {
 
   duplicateProject(id, { fromV = null, title = null } = {}) {
     const src = this.s.branches[id]; if (!src) return null;
-    const vRef = fromV && this.s.commits[fromV] ? fromV : src.head;
-    const srcIr = vRef ? this.s.commits[vRef].ir : (id === this.branch ? this.s.working : createSong());
+    const vRef = fromV && src.commits[fromV] ? fromV : src.head;
+    const srcIr = vRef ? src.commits[vRef].ir : (id === this.branch ? this.s.working : (src.working || createSong()));
     const baseTitle = str(title || `${srcIr.title || this.branchLabel(id)} Copy`).trim().slice(0, 60);
     const nextIr = normalize(clone({ ...srcIr, title: baseTitle }));
     const newId = this.newBranch(baseTitle);
@@ -1168,17 +1357,9 @@ export class VibeHistory {
     const keys = Object.keys(this.s.branches);
     if (keys.length <= 1) { this.reset(); return true; }
     delete this.s.branches[id];
-    // Clean up commits no longer reachable from any remaining project.
-    const keep = new Set();
-    for (const k of Object.keys(this.s.branches)) {
-      for (let v = this.s.branches[k].head; v; v = this.s.commits[v]?.parent) {
-        if (keep.has(v)) break;
-        keep.add(v);
-      }
-    }
-    for (const v of Object.keys(this.s.commits)) if (!keep.has(v)) delete this.s.commits[v];
     if (this.branch === id) {
       const next = this.projects()[0]?.id || Object.keys(this.s.branches)[0];
+      this.s.current.branch = next;
       this.checkout(next, null);
     } else {
       this.save();
@@ -1187,45 +1368,62 @@ export class VibeHistory {
   }
 
   restoreVersion(v) {
-    const c = this.s.commits[v]; if (!c) return null;
+    const c = this.commitOf(v); if (!c) return null;
     return this.commit(c.ir, `Restored ${v}`, { onHead: true });
   }
 
   branchLabel(name) {
     const b = this.s.branches[name];
-    const headTitle = b?.head ? this.s.commits[b.head]?.ir?.title : "";
+    const headTitle = b?.head ? b.commits[b.head]?.ir?.title : "";
     if (b?.label && b.label !== "main") return b.label;
     if (headTitle && headTitle !== "Untitled Vibe") return headTitle;
     return name === "main" ? "Untitled Song" : name.replace("fork-", "Copy ");
   }
-  hasRender(id) { return Object.values(this.s.commits).some((c) => (c.renders || []).some((r) => r.id === id)); }
 
-  addRender(v, render) {
-    const c = this.s.commits[v]; if (!c) return;
+  hasRender(id) {
+    for (const b of Object.values(this.s.branches)) {
+      for (const c of Object.values(b.commits || {})) {
+        if ((c.renders || []).some((r) => r.id === id)) return true;
+      }
+    }
+    return false;
+  }
+
+  addRender(v, render, branch = this.branch) {
+    const c = this.commitOf(v, branch); if (!c) return;
     c.renders = [render, ...(c.renders || []).filter((r) => r.id !== render.id)].slice(0, 6);
     this.save();
   }
   updateRender(id, fields) {
-    for (const c of Object.values(this.s.commits)) for (const r of c.renders || []) if (r.id === id) Object.assign(r, fields);
+    for (const b of Object.values(this.s.branches)) {
+      for (const c of Object.values(b.commits || {})) {
+        for (const r of c.renders || []) if (r.id === id) Object.assign(r, fields);
+      }
+    }
     this.save();
   }
 
   pushChat(msg) { this.s.chat.push(msg); if (this.s.chat.length > 80) this.s.chat.splice(0, this.s.chat.length - 80); this.save(); }
   clearChat() { this.s.chat = []; this.save(); }
 
-  // Drop the oldest commits that no branch head points at.
-  prune(count) {
-    const heads = new Set(Object.values(this.s.branches).map((b) => b.head));
-    const order = Object.values(this.s.commits).sort((a, b) => a.n - b.n);
+  // Drop the oldest non-head commits strictly within one project.
+  prune(count, branch = this.branch) {
+    const b = this.s.branches[branch];
+    if (!b) return;
+    const order = Object.values(b.commits).sort((a, z) => a.n - z.n);
     for (const c of order) {
       if (count <= 0) break;
-      if (heads.has(c.v) || c.v === this.s.current.v) continue;
-      for (const o of Object.values(this.s.commits)) if (o.parent === c.v) o.parent = c.parent;
-      delete this.s.commits[c.v]; count--;
+      if (c.v === b.head || c.v === b.currentV || (branch === this.branch && c.v === this.s.current.v)) continue;
+      for (const o of Object.values(b.commits)) if (o.parent === c.v) o.parent = c.parent;
+      delete b.commits[c.v]; count--;
     }
   }
 
-  reset() { this.s = { seq: 0, commits: {}, branches: { main: { head: null, from: null } }, current: { branch: "main", v: null }, working: createSong(), chat: [] }; this.save(); }
+  reset() {
+    const main = makeBranch("Untitled Vibe");
+    this.s = { schema: 2, branches: { main }, current: { branch: "main", v: null }, working: normalize(clone(main.working)), chat: [] };
+    this.save();
+  }
 }
 
 // ---------------------------------------------------------------- exporters
