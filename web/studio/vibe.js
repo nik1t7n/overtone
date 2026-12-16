@@ -1005,14 +1005,15 @@ export function createVibe(hooks) {
     return out;
   }
 
-  // Catmull-Rom through points, as cubic Beziers.
-  function curvePath(pts, move = true) {
+  // Catmull-Rom through points, as cubic Beziers (optional yClamp keeps steep energy drops from overshooting the stage).
+  function curvePath(pts, move = true, yClamp = null) {
     if (!pts.length) return "";
-    let d = move ? `M${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}` : `L${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
+    const cy = (y) => (yClamp ? Math.max(yClamp[0], Math.min(yClamp[1], y)) : y);
+    let d = move ? `M${pts[0][0].toFixed(1)} ${cy(pts[0][1]).toFixed(1)}` : `L${pts[0][0].toFixed(1)} ${cy(pts[0][1]).toFixed(1)}`;
     for (let i = 0; i < pts.length - 1; i++) {
       const p0 = pts[i - 1] || pts[i], p1 = pts[i], p2 = pts[i + 1], p3 = pts[i + 2] || p2;
-      const c1 = [p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6], c2 = [p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6];
-      d += ` C${c1[0].toFixed(1)} ${c1[1].toFixed(1)} ${c2[0].toFixed(1)} ${c2[1].toFixed(1)} ${p2[0].toFixed(1)} ${p2[1].toFixed(1)}`;
+      const c1 = [p1[0] + (p2[0] - p0[0]) / 6, cy(p1[1] + (p2[1] - p0[1]) / 6)], c2 = [p2[0] - (p3[0] - p1[0]) / 6, cy(p2[1] - (p3[1] - p1[1]) / 6)];
+      d += ` C${c1[0].toFixed(1)} ${c1[1].toFixed(1)} ${c2[0].toFixed(1)} ${c2[1].toFixed(1)} ${p2[0].toFixed(1)} ${cy(p2[1]).toFixed(1)}`;
     }
     return d;
   }
@@ -1056,7 +1057,7 @@ export function createVibe(hooks) {
     }
     // Energy curve: soft fill beneath, the line, a handle per section.
     const line = Array.from({ length: N }, (_, c) => [xOf(c), eY(energyAt(xOf(c)))]);
-    const d = curvePath(line);
+    const d = curvePath(line, true, [10, h - 10]);
     svg.append(svgEl("path", { d: `${d} L${w} ${h} L0 ${h} Z`, fill: "var(--layer-1)", opacity: "0.06" }));
     svg.append(svgEl("path", { d, fill: "none", stroke: "var(--layer-1)", "stroke-width": "2.2", "stroke-linecap": "round", class: "vv-curve" }));
     pts.forEach((p, i) => {
@@ -1080,9 +1081,15 @@ export function createVibe(hooks) {
     const host = $("vv-secs"); host.replaceChildren();
     const spans = sectionSpans(ir), L = timelineBeats(ir) || 1;
     spans.forEach((s, i) => {
+      const e = secEnergy(s);
       const b = btn(`vv-sec${i === cur ? " on" : ""}`, "");
-      b.style.width = `${((s.end - s.start) / L) * 100}%`;
-      b.append(el("span", "vv-sec-name", s.name), el("span", "vv-sec-e", String(secEnergy(s))));
+      const pct = ((s.end - s.start) / L) * 100;
+      b.style.width = `${pct}%`;
+      b.dataset.ftip = `${s.name} · ${s.bars} ${s.bars === 1 ? "bar" : "bars"} · Energy ${e}`;
+      b.setAttribute("aria-label", `${s.name}, ${s.bars} bars, energy ${e}`);
+      const inner = el("span", "vv-sec-inner");
+      inner.append(el("span", "vv-sec-name", s.name), el("span", "vv-sec-e", String(e)), el("span", "vv-sec-dot"));
+      b.append(inner);
       b.onclick = () => {
         engine.seek(s.start);
         if (!engine.playing) { engine.play(s.start); renderTransport(); }
