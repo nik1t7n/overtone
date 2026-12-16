@@ -13,7 +13,7 @@ export const GM_PROGRAMS = {
   juno: 89, lead: 80, poly: 90, supersaw: 81, synthbrass: 62, acid303: 38, hyperlead: 81, fmbell: 10, chiptune: 80,
   sub808: 38, dist808: 38, synthbass: 38, reese: 39, funkbass: 36, rockbass: 34,
   strings: 48, violin: 40, cello: 42, flute: 73, sax: 65, brass: 61, choir: 52,
-  harp: 46, kalimba: 108, koto: 107, marimba: 12,
+  harp: 46, kalimba: 108, koto: 107, marimba: 12, synth_plugin: 81,
 };
 
 // Acoustic and electric instruments a sampled bank plays better than a synth. Synth-native patches (supersaw, 303,
@@ -26,8 +26,8 @@ export const SF2_INSTRUMENTS = new Set([
 
 // Drums: bank 128, GS kit program per drums.js kit, GM key per drum voice (same as midi.js).
 export const DRUM_BANK = 128;
-export const GM_DRUM_KITS = { lofi: 0, trap808: 25, rock: 16, house: 24, dnb: 0, metal: 16, synthwave: 24, phonk: 25, jazz: 40 };
-export const GM_DRUM_NOTES = { kick: 36, snare: 38, clap: 39, rim: 37, ch: 42, oh: 46, crash: 49, perc: 56, tom: 45 };
+export const GM_DRUM_KITS = { lofi: 0, trap808: 25, rock: 16, house: 24, dnb: 0, metal: 16, synthwave: 24, phonk: 25, jazz: 40, indie: 0, acoustic: 0, orchestral: 48 };
+export const GM_DRUM_NOTES = { kick: 36, snare: 38, clap: 39, rim: 37, ch: 42, oh: 46, crash: 49, ride: 51, perc: 56, tom: 45 };
 
 const DB_NAME = "overtone.soundfonts.v1", STORE = "files";
 

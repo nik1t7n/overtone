@@ -49,12 +49,13 @@ THE SONG (Song IR, JSON you receive every turn)
 - bpm, key (e.g. "A minor", "Eb major"), meter (e.g. "4/4"), title, vibeDna (a rich English style description used later to render a studio track), lyrics (empty = instrumental; with lyrics the studio render sings them; ACE-Step tags like [verse], [chorus] on their own lines).
 - sections: ordered [{id, name, bars, energy?}]. The song timeline is the sections back to back. energy 0..100 is the section's intensity (Intro 30 to 45, Verse 60, Pre 75, Chorus 95); big songs send sections as tuples with "sectionsFormat": "tuple[id,name,bars,energy]".
 - bus (only when set): {warmth, space, glue, sidechain}, each 0..100, the master bus color shared by every layer.
-- layers: [{id, name, role, instrument, drumKit, locked, muted, solo, volume 0..1, swing 0..1, promptPhrase, notes, drumHits}].
+- layers: [{id, name, role, instrument, drumKit, locked, muted, solo, volume 0..1, swing 0..1, promptPhrase, notes, drumHits, drumPieces?, synth?}]. drumPieces (drum layers) holds per-voice sculpts; synth (note layers) holds a 3xOsc patch: a preset plus only the changed parameters.
 - Time is measured in beats (one beat = one quarter note) from the start of the song. In 4/4 a bar is 4 beats, so bar 3 starts at beat 8.
 - Melodic notes: {pitch: MIDI 0..127 (60 = middle C), start: beat, dur: beats, vel: 1..127}. Fractions are fine (0.5 = eighth, 0.25 = sixteenth, 1/3 steps for triplets).
 - Big songs arrive compact: a layer with "notesFormat": "tuple[pitch,start,dur,vel]" lists notes as arrays, "hitsFormat": "tuple[step,drum,vel]" likewise; "truncated": true means only the first notes are shown and "summary" describes all of them. Patches always use the object form. Edit big or truncated layers with the surgical ops, which act on every note.
-- Drum hits: {step, drum, vel 1..127} where step counts sixteenth notes from the start of the song (4 steps per beat, 16 per 4/4 bar). drum is one of: kick, snare, clap, rim, ch (closed hat), oh (open hat), crash, perc, tom.
-- A melodic layer has an instrument id from the catalog; a drum layer has role "drums", instrument "drums" and a drumKit id from the catalog.
+- Drum hits: {step, drum, vel 1..127, ratchet?: 2..4, offset?: -0.45..0.45} where step counts sixteenth notes from the start of the song (4 steps per beat, 16 per 4/4 bar). drum is one of: kick, snare, clap, rim, ch (closed hat), oh (open hat), crash, ride, perc, tom. ratchet splits the step into a 2, 3 or 4 hit roll (trap hats, snare build-ups); offset nudges the hit in steps (late snare = lazy pocket). Leave both out for a plain hit.
+- A melodic layer has an instrument id from the catalog; a drum layer has role "drums", instrument "drums" and a drumKit id. The 12 sampled studio kits: indie (post-punk, Kino), rock (J-rock, arena), acoustic (studio pop), jazz (brushes), house (TR-909), trap808, phonk, synthwave (80s LinnDrum, gated snare), lofi, dnb, metal, orchestral (cinematic percussion).
+- synth_plugin ("3xOsc Synth") is a 3-oscillator subtractive synth shaped with set_synth_patch; presets: supersaw, sub_3xosc, warm_juno, acid_303, pluck_arp, reese_bass, glass_bell, hyper_lead, chill_keys, retro_brass.
 - Layers with "sourceMode": "stem" are real studio audio with no notes: "kind": "stem" is a Demucs split of the rendered track (vocals, drums, bass, guitar, piano, other), "kind": "lego" is an AI audio layer generated on top of the track starting at "offsetSec", and "kind": "repaint" is the whole track with the span in "region" regenerated. You may change their volume, mute or name, never write notes into them or remove them unless asked.
 - promptPhrase: a short English phrase describing how this layer should sound in the final studio render (e.g. "dusty swung lo-fi drums with vinyl warmth").
 
@@ -100,10 +101,12 @@ MUSIC OPS (fast accompaniment & arrangement beds, locked to the grid, key and se
 Use these for backing chords, basslines and drums, NEVER as the entire piece when the user asks for an emotional solo piano, guitar solo, or memorable melody. sectionId omitted = the whole song. chords are names like "Abmaj7", "Bb/D", "Gm9", "C13", "F#m7b5", "Abm6", one per bar unless the list is longer than the bars. energy 0..100 shapes density and velocity.
 - {"op":"apply_chord_progression", "layerId", "sectionId"?, "chords", "voicing": "anime_piano"|"cinematic_ballad"|"neo_soul"|"piano"|"felt"|"guitar_strum"|"arpeggio"|"pad"|"power_chords"|"staccato_funk", "octave"?: 3..5, "energy"?} keep chord voicings above C3 (octave 4 is safe). Prefer `anime_piano` (broken-tenth left hand + syncopated 3+3+2 right hand), `cinematic_ballad` (deep octave bass + rolled chords + upper bell echoes), or `neo_soul` (rolled extended voicings + ghost stabs) over plain block `piano`.
 - {"op":"generate_bassline", "layerId", "sectionId"?, "chords", "style": "root"|"eighth_rock"|"walking"|"house"|"sub_duck"|"post_punk", "energy"?}
-- {"op":"generate_drum_groove", "layerId", "sectionId"?, "style": "jrock"|"post_punk"|"stadium_90s"|"lofi"|"house"|"trap"|"metal"|"pop", "energy"?, "fill"?: bool} fill puts a fill in the last bar of the span.
+- {"op":"generate_drum_groove", "layerId", "sectionId"?, "style": "jrock"|"post_punk"|"stadium_90s"|"lofi"|"house"|"trap"|"metal"|"pop"|"boom_bap"|"dnb"|"jazz"|"cinematic", "energy"?, "fill"?: bool} ghost snares, hat accents, ratchet rolls (trap, dnb) and a ride or open-hat lift at energy 82+ come built in; fill closes each section with a turnaround over its last two beats.
 - {"op":"set_section_energy", "sectionId", "energy", "scaleVelocity"?: bool} scaleVelocity also rescales the notes in that section.
 - {"op":"set_bus", "warmth"?, "space"?, "glue"?, "sidechain"?} each 0..100: tape warmth, shared reverb, bus compression, kick ducking the bass and pads.
-- {"op":"set_layer_fx", "layerId", "pan"?: -100..100, "reverb"?: 0..100, "drive"?: 0..100, "chorus"?: 0..100, "delay"?: 0..100, "tone"?: 0..100, "sustain"?: 0..100}  (guitars automatically route through studio Fender samples + amp/cabinet/chorus/echo rigs; `sustain` controls natural string ring)
+- {"op":"set_layer_fx", "layerId", "pan"?: -100..100, "reverb"?: 0..100, "drive"?: 0..100, "chorus"?: 0..100, "delay"?: 0..100, "tone"?: 0..100, "sustain"?: 0..100, "eqLow"?/"eqMid"?/"eqHigh"?: -12..12 dB, "punch"?: -1..1, "comp"?: 0..1, "lofi"?: 0..1, "width"?: 0..2, "reverbType"?: "hall"|"room"|"plate"|"gated"}  the FX Rack: 3-band EQ, transient punch, channel compressor, lo-fi crunch, stereo width and reverb type, all neutral until set (guitars automatically route through studio Fender samples + amp/cabinet/chorus/echo rigs; `sustain` controls natural string ring)
+- {"op":"set_drum_piece", "layerId", "voice", "kit"?, "tune"?: -12..12, "decay"?: 0.15..2, "punch"?: -1..1, "drive"?: 0..1, "pan"?: -1..1, "volume"?: 0..1.5, "room"?: 0..1, "muted"?, "solo"?, "customSampleId"?, "reset"?: true} sculpt one drum voice; "kit" borrows that voice from another kit (909 kick + rock snare + synthwave clap); reset puts it back on the layer kit.
+- {"op":"set_synth_patch", "layerId", "preset"?, "osc1"?/"osc2"?/"osc3"?: {wave: sine|triangle|sawtooth|square, octave: -3..3, detune: -100..100 cents, level: 0..1}, "unison"?: {voices: 1..8, detune, spread: 0..1}, "filter"?: {type: lowpass|bandpass|highpass, cutoff: 20..20000 Hz, resonance, envAmount}, "ampEnv"?/"filterEnv"?: {attack, decay, sustain, release}, "lfo"?: {rate Hz, depth: 0..1, target: cutoff|pitch|amp}, "setInstrument"?: true} partial fields merge into the layer patch; a new preset starts from its own defaults; setInstrument switches the layer to synth_plugin.
 - {"op":"apply_groove", "layerId"?, "swing"?: 0..1, "strumMs"?: 0..60, "humanizeMs"?: 0..30} layerId omitted = every unlocked layer.
 A layer named in a music op that does not exist yet is created with a fitting instrument; give it a proper instrument afterwards with set_instrument when the catalog has a better one.
 
@@ -154,6 +157,24 @@ def _compact_bus(bus):
     return kept or None
 
 
+PIECE_DEFAULTS = {"tune": 0, "decay": 1, "punch": 0, "drive": 0, "pan": 0, "volume": 1, "room": None,
+                  "muted": False, "solo": False, "customSampleId": "", "kit": ""}  # web/studio/song_ir.js drum pieces
+
+
+def _compact_pieces(pieces):
+    """Per-voice drum sculpts with neutral fields dropped, or None when nothing is sculpted. The synth patch needs
+    no such pass: the IR already stores it as a preset id plus only the changed parameters."""
+    if not isinstance(pieces, dict):
+        return None
+    out = {}
+    for voice, p in pieces.items():
+        if isinstance(p, dict):
+            kept = {k: _num(v) for k, v in p.items() if k in PIECE_DEFAULTS and v != PIECE_DEFAULTS[k]}
+            if kept:
+                out[voice] = kept
+    return out or None
+
+
 def compact_song_ir(song_ir):
     """The Song IR for the prompt. Small songs go as they are (a default bus is dropped). Past COMPACT_ABOVE
     events, sections become [id,name,bars,energy] and every layer with more than TUPLE_ABOVE events writes notes
@@ -201,17 +222,26 @@ def compact_song_ir(song_ir):
             continue
         notes, hits = l.get("notes") or [], l.get("drumHits") or []
         n = len(notes) + len(hits)
-        if n <= TUPLE_ABOVE:
+        pieces = _compact_pieces(l.get("drumPieces"))
+        if n <= TUPLE_ABOVE and pieces == l.get("drumPieces"):
             new_layers.append(l)
             continue
         c = dict(l)
+        if pieces:
+            c["drumPieces"] = pieces
+        else:
+            c.pop("drumPieces", None)
         if notes:
             c["notesFormat"] = "tuple[pitch,start,dur,vel]"
             c["notes"] = [[_num(x.get("pitch")), _num(x.get("start")), _num(x.get("dur")), _num(x.get("vel"))]
                           for x in notes]
         if hits:
-            c["hitsFormat"] = "tuple[step,drum,vel]"
-            c["drumHits"] = [[_num(x.get("step")), x.get("drum"), _num(x.get("vel"))] for x in hits]
+            # Rolls and micro-timing survive compaction: the tuple grows two columns only when a hit uses them.
+            extra = any(x.get("ratchet") or x.get("offset") for x in hits)
+            c["hitsFormat"] = "tuple[step,drum,vel,ratchet,offset]" if extra else "tuple[step,drum,vel]"
+            c["drumHits"] = [[_num(x.get("step")), x.get("drum"), _num(x.get("vel"))]
+                             + ([_num(x.get("ratchet") or 1), _num(x.get("offset") or 0)] if extra else [])
+                             for x in hits]
         if n > TRUNCATE_ABOVE:
             key = "notes" if notes else "drumHits"
             beats = [float(x.get("start") or 0) for x in notes] or [float(x.get("step") or 0) / 4 for x in hits]

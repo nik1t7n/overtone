@@ -1,4 +1,4 @@
-// Piano roll audio engine: 37 musical instruments across 6 DAW categories feeding the studio master bus (dsp.js).
+// Piano roll audio engine: 41 musical instruments across 6 DAW categories feeding the studio master bus (dsp.js).
 //   voices -> brightness lowpass -> MasterBus: warmth + tape -> glue -> dry/space reverb -> limiter -> safety -> out
 //   bass/pad voices (and their track channels) enter the bus through its sidechain sub-bus, so kicks can pump them.
 // Grand Piano and Felt Piano use 21 local Salamander Grand Piano samples (A1..A6). When a SoundFont 2 bank is
@@ -8,6 +8,7 @@
 // OfflineAudioContext alike (Vibe Export Master renders through the same voices).
 import { MasterBus, BUS_DEFAULTS, makeSafetyCurve, normalizeBus, normalizeFx } from "./dsp.js";
 import { SoundFontBank, GM_PROGRAMS, SF2_INSTRUMENTS } from "./soundfont.js";
+import { playSynthPluginNote } from "./synth_plugin.js";
 
 // Authentic guitar rigs, natural string ring ("let ring") and CC0 studio Fender multi-samples shared across live
 // playback, Piano Roll preview, Studio multitrack, offline export and the Layer Tone & FX popover.
@@ -114,6 +115,7 @@ export const INSTRUMENTS = [
   { id: "hyperlead", label: "Cyber Hyperlead", category: "synths", desc: "Bright FM shimmer, pitch snap", prompt: "bright glossy FM hyperpop lead with a snappy pitch attack", preview: [67, 71, 74, 79] },
   { id: "fmbell", label: "FM Crystal", category: "synths", desc: "Glassy DX7 electric bell", prompt: "glassy DX7 FM electric bells", preview: [67, 71, 74] },
   { id: "chiptune", label: "Retro 8-Bit", category: "synths", desc: "Warm chiptune pulse wave", prompt: "nostalgic 8-bit chiptune synth", preview: [60, 64, 67, 72] },
+  { id: "synth_plugin", label: "3xOsc Synth", category: "synths", desc: "3 oscillators, unison, filter env & LFO", prompt: "customizable 3-oscillator subtractive synthesizer with unison, filter envelope and LFO", preview: [57, 60, 64, 69] },
   // Bass
   { id: "sub808", label: "808 Sub Bass", category: "bass", desc: "Deep boom & pitch drop", prompt: "deep booming 808 sub bass", preview: [41, 45] },
   { id: "dist808", label: "Distorted 808", category: "bass", desc: "Saturated phonk & trap boom", prompt: "heavy distorted 808 bass with warm grit, phonk and trap", preview: [41, 44] },
@@ -328,11 +330,15 @@ export class SoundEngine {
 
   // Start a note; returns a release function (atTime). `output` routes it into a node instead of the
   // shared bus (a Vibe layer's volume), which must itself lead into `this.bus`.
-  // Optional `opts.sustain` (0..1) scales natural string ring ("let ring") on guitars.
+  // Optional `opts.sustain` (0..1) scales natural string ring ("let ring") on guitars. `opts.synth` (a 3xOsc patch,
+  // see synth_plugin.js) plays the 3xOsc engine for "synth_plugin" and for any synth-category layer that carries one.
   noteOn(pitch, when = 0, velocity = 0.8, instrumentId = null, output = null, opts = null) {
     const ctx = this.ensure();
     const start = Math.max(when, ctx.currentTime);
     const id = normalizeInstrument(instrumentId || this.settings.instrument);
+    if (id === "synth_plugin" || (opts?.synth && INSTRUMENT_MAP[id]?.category === "synths")) {
+      return playSynthPluginNote(ctx, output || this.bus, pitch, start, null, velocity, opts?.synth ?? null);
+    }
     const prof = GUITAR_PROFILES[id];
     const gBank = this.guitarSampleBank(id);
     if (gBank) {
@@ -1053,6 +1059,11 @@ export class SoundEngine {
     oscs.push(lfo);
     for (const o of oscs) o.start(start);
     return this.releaser(ctx, g, oscs, 0.7);
+  }
+
+  // 3xOsc Synth with its default preset (noteOn passes a layer's own patch from opts.synth).
+  synth_plugin(ctx, pitch, start, velocity) {
+    return playSynthPluginNote(ctx, this.output || this.bus, pitch, start, null, velocity, null);
   }
 
   acid303(ctx, pitch, start, velocity) {

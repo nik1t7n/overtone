@@ -118,7 +118,7 @@ test("maps cover every instrument in sound.js and every drum voice", () => {
   for (const i of INSTRUMENTS) assert.ok(Number.isInteger(GM_PROGRAM_MAP[i.id]) && GM_PROGRAM_MAP[i.id] >= 0 && GM_PROGRAM_MAP[i.id] < 128, i.id);
   assert.deepEqual(Object.keys(GM_PROGRAM_MAP).sort(), INSTRUMENTS.map((i) => i.id).sort());
   for (const v of DRUM_VOICES) assert.ok(GM_DRUM_MAP[v] >= 35 && GM_DRUM_MAP[v] <= 81, v);
-  assert.deepEqual(GM_DRUM_MAP, { kick: 36, snare: 38, clap: 39, rim: 37, ch: 42, oh: 46, crash: 49, perc: 56, tom: 45 });
+  assert.deepEqual(GM_DRUM_MAP, { kick: 36, snare: 38, clap: 39, rim: 37, ch: 42, oh: 46, crash: 49, ride: 51, perc: 56, tom: 45 });
 });
 
 test("multi-layer song: conductor, programs, channels, notes and ticks", () => {

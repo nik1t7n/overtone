@@ -1,0 +1,45 @@
+Overtone studio drum samples
+============================
+
+Every file in this folder is CC0 1.0 Universal (Public Domain Dedication) or Public Domain.
+Each one-shot was trimmed to its first transient (-55 dB), DC-filtered (12 Hz high-pass), faded at the
+tail, peak-normalized to -1.5 dBFS and encoded as 160 kbps 44.1 kHz mono MP3 with ffmpeg / libmp3lame.
+Multi-mic sources were blended into one mono one-shot (close + overhead + room).
+
+acoustic-rock/  (kick, snare soft+hard layers, rim, closed hat soft+hard, open hat, crash, ride, tom, clap, perc)
+  Virtuosity Drums by Versilian Studios and Karoryfer Samples
+  https://github.com/sfzinstruments/virtuosity_drums
+  License: CC0 1.0 Universal  https://github.com/sfzinstruments/virtuosity_drums/blob/master/LICENSE
+  clap.mp3: three real hand claps layered (VCSL, see below)
+  perc.mp3: tambourine hit (VCSL, see below)
+
+indie-vintage/  (kick, snare soft+hard, sidestick, closed hat soft+hard, open hat, crash, ride, tom, cymbal stack perc)
+  Big Rusty Drums by Karoryfer Samples
+  https://github.com/sfzinstruments/karoryfer.big-rusty-drums
+  License: CC0 1.0 Universal  https://github.com/sfzinstruments/karoryfer.big-rusty-drums/blob/main/LICENSE
+
+jazz-brushes/  (kick, brushed snare soft+hard, sidestick, brushed hats, brushed crash, sizzle ride, brushed tom,
+                brush stir perc)
+  Big Rusty Drums by Karoryfer Samples (same source and license as above)
+  clap.mp3: finger snap from Body Percussion
+  https://github.com/sfzinstruments/body_percussion
+  License: CC0 1.0 Universal  https://github.com/sfzinstruments/body_percussion/blob/main/LICENSE
+
+orchestral/  (concert bass drum soft+hard, concert snare soft+hard, snare stick click, triangle muted/open,
+              clash cymbals, suspended cymbal, gong, timpani)
+  VCSL - Versilian Community Sample Library by Versilian Studios
+  https://github.com/sgossner/VCSL
+  License: CC0 1.0 Universal  https://github.com/sgossner/VCSL/blob/master/LICENSE
+
+linndrum/  (kick, snare, clap, sidestick, closed hat, open hat, crash, ride, cabasa, conga, tom)
+  LinnDrum LM-2 samples, collected in oramics/sampled
+  https://github.com/oramics/sampled/tree/master/DM/LM-2
+  License: Public Domain (as stated in https://github.com/oramics/sampled/blob/master/DM/LM-2/README.md)
+
+tr808/ and tr909/
+  Original Overtone renders of analog drum-machine circuit models (bridged-T resonator kick and toms, dual
+  resonator snare, multi-burst noise clap, six-oscillator metallic hats and cymbals, two-oscillator cowbell;
+  the 909-style cymbals are quantized to 6 bits like the original ROM). No third-party audio is used.
+  License: CC0 1.0 Universal (dedicated by the Overtone authors).
+  tr909 perc uses linndrum/conga.mp3 (Public Domain, above).
+  Roland, TR-808 and TR-909 are trademarks of Roland Corporation, named here only to describe the style.

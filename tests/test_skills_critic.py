@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from server import critic, prompt, skills, studio_server  # noqa: E402
 
-EXPECTED = {"j-rock-anime", "soviet-post-punk", "stadium-90s-pop", "lofi-hiphop", "parody-cover", "mixing-mastering"}
+EXPECTED = {"j-rock-anime", "soviet-post-punk", "stadium-90s-pop", "lofi-hiphop", "parody-cover", "mixing-mastering", "drums-groove"}
 EM_DASH = chr(0x2014)
 
 

@@ -2,6 +2,11 @@
 // Keeps the Producer agent 100% synchronized with every UI feature, export format, project, version, and chat
 // in ~160 tokens - zero stale hardcoded UI descriptions in prompts.
 
+// Studio racks the Producer can drive with set_drum_piece, set_layer_fx and set_synth_patch.
+const DRUM_RACK = Object.freeze({ voices: 10, kits: 12, features: ["step_sequencer", "per_piece_sculpt", "mix_and_match_kits", "custom_oneshot_drop", "ratchet_rolls", "hihat_choke"] });
+const FX_RACK = Object.freeze({ modules: ["eq3", "punch", "comp", "drive", "chorus", "delay", "reverb_types", "lofi", "width", "pan"] });
+const SYNTH_PLUGIN = Object.freeze({ instrument: "synth_plugin", presets: ["supersaw", "sub_3xosc", "warm_juno", "acid_303", "pluck_arp", "reese_bass", "glass_bell", "hyper_lead", "chill_keys", "retro_brass"] });
+
 export function buildUiManifest({
   mode = "vibe",
   studioView = "tracks",
@@ -66,6 +71,9 @@ export function buildUiManifest({
       guitarVoices: ["postpunk_guitar", "jazz_guitar", "steel_guitar", "eguitar", "rock_guitar", "pluck", "metal_guitar", "synth_guitar"],
       uiHint: "Hover tile sliders icon or right-click any layer to sculpt Tone & FX live",
     },
+    drumRack: DRUM_RACK,
+    fxRack: FX_RACK,
+    synthPlugin: SYNTH_PLUGIN,
     deconstruct: deconstructManifest({ caps, deconstructActive, xray }),
   };
   return ui;

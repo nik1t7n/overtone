@@ -5,6 +5,20 @@ import { fromABC } from "./abc.js";
 import { renderMarkdown } from "./markdown.js";
 import { deconstructBridge } from "./deconstruct_ui.js";
 
+// Chat pills for a song patch: added / removed layers, kept (locked) layers and every edit badge, including drum piece
+// sculpts (set_drum_piece) and synth patches (set_synth_patch). A skipped op reads "Skipped drum piece: locked".
+function badgeText(b) {
+  const t = String(b?.text ?? "").trim();
+  if (!t) return "";
+  return b?.kind === "add" ? `Added ${t}` : b?.kind === "remove" ? `Removed ${t}` : t;
+}
+function skipText(s) {
+  if (s == null) return "Skipped";
+  if (typeof s !== "object") return String(s);
+  const what = String(s.op || "change").replace(/^(set|add)_/, "").replace(/_/g, " ");
+  return `Skipped ${what}${s.layerId ? ` on ${s.layerId}` : ""}${s.reason ? `: ${s.reason}` : ""}`;
+}
+
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const btn = (cls, text, onclick) => { const b = el("button", cls, text); b.type = "button"; if (onclick) b.onclick = onclick; return b; };
@@ -86,7 +100,7 @@ export function createAssistant(hooks) {
     if (!msgs.length) {
       msgs = (hooks.legacyChat?.() || []).filter((m) => m.content).map((m) => ({
         role: m.role, content: m.content, at: m.at, v: m.v,
-        pills: (m.badges || []).map((b) => ({ ok: true, text: b.text })),
+        pills: (m.badges || []).map((b) => ({ ok: true, text: badgeText(b) || String(b?.text || "") })),
       })).slice(-40);
     }
     const pid = hooks.projectId?.() || null;
@@ -462,8 +476,8 @@ export function createAssistant(hooks) {
         } else if (event === "patch") {
           run(() => {
             const res = hooks.applyPatch(payload);
-            for (const b of res.badges || []) reply.pills.push({ ok: true, text: `${b.kind === "add" ? "Added " : b.kind === "remove" ? "Removed " : ""}${b.text}` });
-            for (const s of res.skipped || []) reply.pills.push({ ok: false, text: String(s) });
+            for (const b of res.badges || []) { const text = badgeText(b); if (text) reply.pills.push({ ok: true, text }); }
+            for (const s of res.skipped || []) reply.pills.push({ ok: false, text: skipText(s) });
             if (res.v) reply.v = res.v;
           });
         } else if (event === "trace") {
@@ -645,7 +659,7 @@ export function createAssistant(hooks) {
 
   // A message from elsewhere in the app (a Lego or Repaint result, a hum), shown as the assistant's.
   function note(m) {
-    data.messages.push({ role: "assistant", at: Date.now(), content: m.content || "", v: m.v, pills: (m.badges || []).map((b) => ({ ok: true, text: b.text })) });
+    data.messages.push({ role: "assistant", at: Date.now(), content: m.content || "", v: m.v, pills: (m.badges || []).map((b) => ({ ok: true, text: badgeText(b) || String(b?.text || "") })) });
     save(); render();
     if (!isOpen()) { unread = true; tile(); }
   }

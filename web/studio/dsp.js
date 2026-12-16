@@ -2,12 +2,22 @@
 //   duck (bass/pad sub-bus, kick sidechain) -\
 //   input -> warmth shelves -> tape drive -> tape curve -> makeup -> glue -> dry ------------> limiter -> safety -> out
 //                                                                      \-> space send -> reverb -> wet -/
-//   track channel: input -> drive -> curve -> makeup -> dry + chorus -> pan -> bus input (or duck)
-//                                                                         \-> reverb send
+//   track channel: input -> drive -> curve -> makeup -> tone -> [EQ -> punch -> comp -> lofi] -> dry + chorus + echo
+//                  -> [width] -> pan -> bus input (or duck)
+//                                \-> reverb send (hall | room | plate | gated, one shared convolver per bus and type)
+// Bracketed FX Rack modules are built the first time their setting leaves neutral and spliced out again when it
+// returns exactly to neutral, so an untouched channel carries no extra node and sounds bit-identical to before.
 // Waveshaper curves and impulse responses are built once and shared; a channel or a kick allocates nodes only.
 // A context without createConvolver (a Node mock) simply has no reverb path.
 
 export const BUS_DEFAULTS = { warmth: 35, space: 28, glue: 50, sidechain: 0 };
+
+// Every track FX parameter at its neutral value. tone and sustain are 0..1 with 0.5 neutral (the stored IR range);
+// the FX Rack fields after them are all neutral here, so a song that never touches them sounds exactly as before.
+export const FX_DEFAULTS = Object.freeze({
+  drive: 0, chorus: 0, delay: 0, reverb: 0, sustain: 0.5, tone: 0.5, pan: 0,
+  eqLow: 0, eqMid: 0, eqHigh: 0, punch: 0, comp: 0, lofi: 0, width: 1, reverbType: "hall",
+});
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const fin = (v, d) => (typeof v === "number" && Number.isFinite(v) ? v : d);
@@ -40,10 +50,18 @@ export function makeTubeCurve(n = 1024, k = 3.2, bias = 0.14) {
   return c;
 }
 
-let sharedTape = null, sharedTube = null, sharedSafety = null;
+// Deterministic staircase (bit-depth reduction): `levels` flat steps across -1..1, mid-tread so silence stays silent.
+export function makeStaircaseCurve(n = 4097, levels = 48) {
+  const c = new Float32Array(n), step = 2 / levels;
+  for (let i = 0; i < n; i++) c[i] = clamp(Math.round(((i * 2) / (n - 1) - 1) / step) * step, -1, 1);
+  return c;
+}
+
+let sharedTape = null, sharedTube = null, sharedSafety = null, sharedStair = null;
 const tapeCurve = () => (sharedTape ||= makeTapeCurve());
 const tubeCurve = () => (sharedTube ||= makeTubeCurve());
 const safetyCurve = () => (sharedSafety ||= makeSafetyCurve());
+const stairCurve = () => (sharedStair ||= makeStaircaseCurve());
 
 // Authentic speaker cabinet & acoustic body formant profiles for guitars.
 // Clean / Post-Punk / Jazz run through crystal-clean solid-state headroom (JC-120 style, zero dirt at drive=0);
@@ -75,7 +93,10 @@ export const IMPULSES = {
   hall: { seconds: 2.8, decay: 0.62, predelay: 0.014, early: [0.011, 0.019, 0.027, 0.041, 0.053], bright: 0.55, damp: 0.45, level: 0.5 },
   room: { seconds: 0.9, decay: 0.18, predelay: 0.004, early: [0.005, 0.009, 0.013, 0.017, 0.024, 0.031], bright: 0.62, damp: 0.4, level: 0.62 },
   plate: { seconds: 1.9, decay: 0.48, predelay: 0, early: [], bright: 0.8, damp: 0.25, level: 0.42 },
+  // 80s gated reverb: a dense, bright, barely decaying bloom held for 220 ms, then a hard gate closes it in ~12 ms.
+  gated: { seconds: 0.26, decay: 0.9, predelay: 0.004, early: [0.003, 0.007, 0.011, 0.016], bright: 0.82, damp: 0.12, level: 0.5, gate: 0.22, gateFade: 0.012, seed: 4421 },
 };
+export const REVERB_TYPES = Object.keys(IMPULSES);
 const irCache = new WeakMap();
 
 export function makeImpulse(ctx, type = "hall") {
@@ -87,13 +108,14 @@ export function makeImpulse(ctx, type = "hall") {
   const buffer = ctx.createBuffer(2, length, rate);
   const pre = Math.floor(rate * spec.predelay), fade = Math.max(1, Math.floor(rate * 0.002));
   for (let ch = 0; ch < 2; ch++) {
-    const data = buffer.getChannelData(ch), rand = rng(9173 + ch * 7919 + type.length * 131);
+    const data = buffer.getChannelData(ch), rand = rng((spec.seed ?? 9173 + type.length * 131) + ch * 7919);
     let low = 0;
     for (let i = pre; i < length; i++) {
       const t = (i - pre) / rate;
       const k = spec.bright - spec.damp * Math.min(1, t / spec.seconds);
       low += k * ((rand() * 2 - 1) - low);
-      data[i] = low * Math.exp(-t / spec.decay) * spec.level * Math.min(1, (i - pre) / fade);
+      const gate = spec.gate ? clamp(1 - (t - spec.gate) / spec.gateFade, 0, 1) : 1;
+      data[i] = low * Math.exp(-t / spec.decay) * spec.level * Math.min(1, (i - pre) / fade) * gate;
     }
     for (const [j, at] of spec.early.entries()) {
       const i = pre + Math.floor(rate * at * (ch ? 1.07 : 1));
@@ -109,6 +131,185 @@ const busOfNode = new WeakMap();
 export const busForNode = (node) => (node && typeof node === "object" ? busOfNode.get(node) || null : null);
 
 const ramp = (param, v, t) => { if (param) param.setTargetAtTime(v, t, SMOOTH); };
+const snap = (param, v, t) => { if (param) param.setValueAtTime(v, t); };
+
+// ---- FX Rack insert modules ----------------------------------------------------------------------------------
+// Each module: { active(c), build() -> { input, output, set(c, t, go) } }. build() leaves every param neutral; set()
+// moves params with `go`, which jumps straight to the value when the channel is created (no ramp-in on the first
+// note) and glides afterwards, so turning a knob mid-playback is click-free.
+
+const biquad = (ctx, type, f, q, gainDb = 0) => {
+  const b = ctx.createBiquadFilter(); b.type = type; b.frequency.value = f; b.Q.value = q; b.gain.value = gainDb;
+  return b;
+};
+const neutralComp = (ctx, attack, release) => {
+  const c = ctx.createDynamicsCompressor();
+  c.threshold.value = 0; c.ratio.value = 1; c.knee.value = 6; c.attack.value = attack; c.release.value = release;
+  return c;
+};
+const dbToGain = (db) => 10 ** (db / 20);
+// A DynamicsCompressorNode adds its own automatic makeup gain, (1 / gain at 0 dBFS) ^ 0.6 per the WebAudio spec,
+// tuned for full-scale input. A channel peaks far lower (about -20 dBFS), so that makeup alone would lift it 10+ dB.
+// The trim swaps it for makeup that undoes the reduction at -20 dBFS, plus the module's own `netDb`.
+const REF_DB = -20;
+const compTrim = (thresholdDb, ratio, netDb = 0) => {
+  const slope = 1 - 1 / ratio;
+  return dbToGain(netDb + slope * Math.max(0, REF_DB - thresholdDb) - 0.6 * -thresholdDb * slope);
+};
+
+// 3-band EQ: low shelf 120 Hz, peaking mid 1.2 kHz (Q 0.9), high shelf 6.5 kHz; 0 dB each is exact passthrough.
+function eqModule(ctx, nodes) {
+  return {
+    active: (c) => c.eqLow !== 0 || c.eqMid !== 0 || c.eqHigh !== 0,
+    build() {
+      const lo = biquad(ctx, "lowshelf", 120, 0.7), mid = biquad(ctx, "peaking", 1200, 0.9), hi = biquad(ctx, "highshelf", 6500, 0.7);
+      lo.connect(mid).connect(hi);
+      nodes.push(lo, mid, hi);
+      return { input: lo, output: hi, set: (c, t, go) => { go(lo.gain, c.eqLow, t); go(mid.gain, c.eqMid, t); go(hi.gain, c.eqHigh, t); } };
+    },
+  };
+}
+
+// Punch: presence EQ (3.6 kHz) plus a transient contour. punch > 0 adds snap and trims 280 Hz mud, and a slow-attack
+// fast-release compressor lets each attack through before it clamps the body (transients stand out); punch < 0
+// rounds harsh attacks with a fast-attack compressor and a presence cut.
+function punchModule(ctx, nodes) {
+  const dyn = typeof ctx.createDynamicsCompressor === "function";
+  return {
+    active: (c) => c.punch !== 0,
+    build() {
+      const presence = biquad(ctx, "peaking", 3600, 0.8), mud = biquad(ctx, "peaking", 280, 1.0);
+      presence.connect(mud);
+      nodes.push(presence, mud);
+      let comp = null, makeup = null, output = mud;
+      if (dyn) {
+        comp = neutralComp(ctx, 0.028, 0.07); makeup = ctx.createGain(); makeup.gain.value = 1;
+        mud.connect(comp).connect(makeup); output = makeup;
+        nodes.push(comp, makeup);
+      }
+      return {
+        input: presence, output,
+        set(c, t, go) {
+          const p = c.punch, a = Math.abs(p);
+          go(presence.gain, p * (p > 0 ? 4.5 : 5), t);
+          go(mud.gain, p > 0 ? -2.5 * p : 0, t);
+          if (!comp) return;
+          go(comp.attack, p > 0 ? 0.028 : 0.0015, t);
+          go(comp.release, p > 0 ? 0.07 : 0.09, t);
+          const thr = p > 0 ? -10 - 18 * a : -8 - 16 * a, ratio = p > 0 ? 1 + 2.5 * a : 1 + 2 * a;
+          go(comp.threshold, thr, t);
+          go(comp.ratio, ratio, t);
+          go(makeup.gain, compTrim(thr, ratio, (p > 0 ? 1.5 : 1) * a), t);
+        },
+      };
+    },
+  };
+}
+
+// OTT-style channel crunch: threshold and ratio rise smoothly with comp (max 8:1 at -36 dB); net level grows by up
+// to about +2 dB as quiet detail comes up, never the compressor's own 15-20 dB automatic makeup.
+function compModule(ctx, nodes) {
+  return {
+    active: (c) => c.comp > 0,
+    supported: typeof ctx.createDynamicsCompressor === "function",
+    build() {
+      const comp = neutralComp(ctx, 0.003, 0.12), makeup = ctx.createGain(); makeup.gain.value = 1;
+      comp.connect(makeup);
+      nodes.push(comp, makeup);
+      return {
+        input: comp, output: makeup,
+        set(c, t, go) {
+          const thr = -14 - 22 * c.comp, ratio = 1 + 7 * c.comp;
+          go(comp.threshold, thr, t);
+          go(comp.ratio, ratio, t);
+          go(makeup.gain, compTrim(thr, ratio, 2 * c.comp), t);
+        },
+      };
+    },
+  };
+}
+
+// Lo-fi: a cached staircase curve blended in parallel (bit grit grows with lofi), then a warm lowpass gliding
+// 18 kHz -> 3.8 kHz and a gentle 850 Hz body bump.
+function lofiModule(ctx, nodes, curve) {
+  const topHz = Math.min(20000, (ctx.sampleRate || 48000) * 0.45);
+  return {
+    active: (c) => c.lofi > 0,
+    build() {
+      const input = ctx.createGain(), dry = ctx.createGain(), wet = ctx.createGain(), sum = ctx.createGain();
+      input.gain.value = 1; dry.gain.value = 1; wet.gain.value = 0; sum.gain.value = 1;
+      const crush = ctx.createWaveShaper(); crush.curve = curve; crush.oversample = "none";
+      const lp = biquad(ctx, "lowpass", topHz, 0.6), warm = biquad(ctx, "peaking", 850, 0.7);
+      input.connect(dry).connect(sum);
+      input.connect(crush).connect(wet).connect(sum);
+      sum.connect(lp).connect(warm);
+      nodes.push(input, dry, wet, sum, crush, lp, warm);
+      return {
+        input, output: warm,
+        set(c, t, go) {
+          const l = c.lofi;
+          go(wet.gain, 0.5 * l, t);
+          go(dry.gain, 1 - 0.4 * l, t);
+          go(lp.frequency, Math.min(topHz, 18000 * (3800 / 18000) ** l), t);
+          go(warm.gain, 2.5 * l, t);
+        },
+      };
+    },
+  };
+}
+
+// Stereo width by Mid-Side: L' = M + w*S, R' = M - w*S. 0 = mono, 1 = exact passthrough, 2 = double side; above 1
+// the output trims gently (-1.9 dB at 2) so widening never pushes peaks into the bus.
+function widthModule(ctx, nodes) {
+  return {
+    active: (c) => c.width !== 1,
+    supported: typeof ctx.createChannelSplitter === "function" && typeof ctx.createChannelMerger === "function",
+    build() {
+      const input = ctx.createGain(); input.gain.value = 1;
+      input.channelCount = 2; input.channelCountMode = "explicit"; input.channelInterpretation = "speakers"; // mono -> L=R
+      const split = ctx.createChannelSplitter(2), merge = ctx.createChannelMerger(2);
+      const g = () => { const n = ctx.createGain(); n.gain.value = 0; return n; };
+      const ll = g(), rl = g(), rr = g(), lr = g(), output = ctx.createGain();
+      ll.gain.value = 1; rr.gain.value = 1; output.gain.value = 1;
+      input.connect(split);
+      split.connect(ll, 0); split.connect(lr, 0); split.connect(rr, 1); split.connect(rl, 1);
+      ll.connect(merge, 0, 0); rl.connect(merge, 0, 0); rr.connect(merge, 0, 1); lr.connect(merge, 0, 1);
+      merge.connect(output);
+      nodes.push(input, split, ll, rl, rr, lr, merge, output);
+      return {
+        input, output,
+        set(c, t, go) {
+          const w = c.width, same = (1 + w) / 2, cross = (1 - w) / 2;
+          go(ll.gain, same, t); go(rr.gain, same, t); go(rl.gain, cross, t); go(lr.gain, cross, t);
+          go(output.gain, w > 1 ? 1 / (1 + 0.25 * (w - 1)) : 1, t);
+        },
+      };
+    },
+  };
+}
+
+// A run of insert modules spliced between two fixed nodes. `from` must feed only this run.
+function insertRun(from, to, mods) {
+  let live = [];
+  const links = (list) => {
+    const out = []; let prev = from;
+    for (const m of list) { out.push([prev, m.unit.input]); prev = m.unit.output; }
+    out.push([prev, to]);
+    return out;
+  };
+  from.connect(to);
+  return {
+    update(c, t, initial = false) {
+      const want = mods.filter((m) => m.supported !== false && m.active(c));
+      for (const m of want) { m.unit ||= m.build(); m.unit.set(c, t, initial ? snap : ramp); }
+      if (want.length === live.length && want.every((m, i) => m === live[i])) return;
+      for (const [a, b] of links(live)) { try { a.disconnect(b); } catch {} }
+      live = want;
+      for (const [a, b] of links(live)) a.connect(b);
+    },
+    active: () => live.map((m) => m.name),
+  };
+}
 
 export class MasterBus {
   constructor(ctx, destination = ctx.destination, { tapeCurve: tc = null, safetyCurve: sc = null, tubeCurve: tub = null, impulse = "hall" } = {}) {
@@ -141,9 +342,11 @@ export class MasterBus {
     this.reverbIn = ctx.createGain(); this.reverbIn.gain.value = 1;
     this.send = ctx.createGain(); this.wet = ctx.createGain();
     this.reverb = null;
+    this.impulseType = IMPULSES[impulse] ? impulse : "hall";
+    this.reverbInputs = new Map(); // extra per-type convolvers, built on first channel that asks for them
     if (typeof ctx.createConvolver === "function") {
       this.reverb = ctx.createConvolver();
-      this.reverb.buffer = makeImpulse(ctx, impulse);
+      this.reverb.buffer = makeImpulse(ctx, this.impulseType);
       this.glue.connect(this.send).connect(this.reverbIn);
       this.reverbIn.connect(this.reverb).connect(this.wet).connect(this.limiter);
     }
@@ -189,6 +392,23 @@ export class MasterBus {
     return db;
   }
 
+  // Reverb input for one impulse type: the bus reverb for its own type, otherwise one shared convolver per type
+  // (built once, impulse cached per context) feeding the same space-controlled wet return. null without a convolver.
+  reverbInputFor(type = this.impulseType) {
+    if (!this.reverb) return null;
+    const ty = IMPULSES[type] ? type : this.impulseType;
+    if (ty === this.impulseType) return this.reverbIn;
+    let r = this.reverbInputs.get(ty);
+    if (!r) {
+      const input = this.ctx.createGain(); input.gain.value = 1;
+      const conv = this.ctx.createConvolver(); conv.buffer = makeImpulse(this.ctx, ty);
+      input.connect(conv).connect(this.wet);
+      r = { input, conv };
+      this.reverbInputs.set(ty, r);
+    }
+    return r.input;
+  }
+
   // A per-track studio channel strip (optional guitar amp/cab rig + dual-voice stereo BBD chorus + warm analog tape
   // echo + tone tilt + pan + reverb send). Works identically in AudioContext and OfflineAudioContext (Export).
   createTrackChannel(fx = {}, { duck = false, dest = null, rig = null, bpm = 120 } = {}) {
@@ -232,6 +452,15 @@ export class MasterBus {
       chain.connect(toneLp); chain = toneLp; nodes.push(toneLp);
     }
 
+    // FX Rack inserts (EQ -> punch -> comp -> lofi) between the tone filter and the dry/chorus/echo split.
+    const rackOut = ctx.createGain(); rackOut.gain.value = 1; nodes.push(rackOut);
+    const named = (name, m) => Object.assign(m, { name });
+    const preRack = insertRun(chain, rackOut, [
+      named("eq", eqModule(ctx, nodes)), named("punch", punchModule(ctx, nodes)),
+      named("comp", compModule(ctx, nodes)), named("lofi", lofiModule(ctx, nodes, this.stairCurve || stairCurve())),
+    ]);
+    chain = rackOut;
+
     const dry = ctx.createGain();
     // True dual-voice analog BBD stereo chorus (Roland JC-120 / Boss CE-2 shimmer: warm 3.4 kHz BBD lowpass
     // removes harsh comb-filter ringing while slow L/R modulation opens liquid stereo width).
@@ -260,8 +489,9 @@ export class MasterBus {
 
     const sum = ctx.createGain(); sum.gain.value = 1;
     const panner = hasPan ? ctx.createStereoPanner() : null;
-    const mix = panner || sum;
-    if (panner) sum.connect(panner);
+    const mix = panner || ctx.createGain();
+    // Stereo width sits on the summed dry + chorus + echo image, before the panner.
+    const postRack = insertRun(sum, mix, [named("width", widthModule(ctx, nodes))]);
     const send = ctx.createGain(); send.gain.value = 0;
 
     chain.connect(dry).connect(sum);
@@ -288,16 +518,31 @@ export class MasterBus {
     }
 
     mix.connect(dest || (duck ? this.duck : this.input));
-    if (this.reverbIn) mix.connect(send).connect(this.reverbIn);
+    // Reverb send: routed to the shared convolver of the channel's reverbType (a type is only allocated once the
+    // channel actually sends to it; an untouched channel keeps the bus reverb, exactly as before).
+    const reverbFor = typeof this.reverbInputFor === "function" ? (ty) => this.reverbInputFor(ty)
+      : typeof this.reverbFor === "function" ? this.reverbFor : () => this.reverbIn || null;
+    mix.connect(send);
+    let sendType = null, sendTarget = null;
+    const routeSend = (c) => {
+      const ty = c.reverb > 0 ? c.reverbType : (sendType || "hall");
+      if (ty === sendType) return;
+      const target = reverbFor(ty) || null;
+      sendType = ty;
+      if (target === sendTarget) return;
+      if (sendTarget) { try { send.disconnect(sendTarget); } catch {} }
+      if (target) send.connect(target);
+      sendTarget = target;
+    };
     lfoL.start(ctx.currentTime);
     lfoR.start(ctx.currentTime);
     nodes.push(dry, chLp, chDelayL, chDelayR, chGainL, chGainR, lfoL, lfoR, lfoDepthL, lfoDepthR, echoDelayL, echoDelayR, echoTone, echoFb, echoWetL, echoWetR, sum, send);
-    if (panner) nodes.push(panner);
+    nodes.push(mix);
 
     const baseLp = spec ? spec.lp : 16000;
     const baseDrive = spec ? spec.baseDrive : 0;
-    const setFx = (f = {}, at = null) => {
-      const t = at ?? ctx.currentTime, c = normalizeFx(f);
+    const applyFx = (f = {}, at = null, initial = false) => {
+      const t = at ?? ctx.currentTime, n = normalizeFx(f), c = { ...FX_DEFAULTS, ...n };
       const drv = clamp(Math.max(c.drive, baseDrive * 0.5), 0, 1);
       // At drive = 0, pre.gain sits deep in the linear zone (0.10 -> THD < 0.1%, crystal clean!);
       // pushing Drive up smoothly saturates into warm tube/tape overdrive.
@@ -316,45 +561,52 @@ export class MasterBus {
       }
       if (panner) ramp(panner.pan, c.pan, t);
       ramp(send.gain, 0.95 * c.reverb, t);
-      return c;
+      preRack.update(c, t, initial);
+      postRack.update(c, t, initial);
+      routeSend(c);
+      return n;
     };
-    setFx(fx, 0);
+    const setFx = (f = {}, at = null) => applyFx(f, at);
+    applyFx(fx, 0, true);
     let stopped = false;
     const disconnect = () => {
       if (!stopped) { stopped = true; try { lfoL.stop(); } catch {} try { lfoR.stop(); } catch {} }
       for (const n of nodes) { try { n.disconnect(); } catch {} }
     };
-    return { input, setFx, disconnect, nodes };
+    return { input, setFx, disconnect, nodes, rack: () => [...preRack.active(), ...postRack.active()], reverbType: () => sendType };
   }
 
   disconnect() {
     for (const n of [this.input, this.duck, this.lowShelf, this.highShelf, this.drive, this.tape, this.makeup, this.glue, this.dry, this.send, this.reverbIn, this.reverb, this.wet, this.limiter, this.safety]) {
       try { n?.disconnect(); } catch {}
     }
+    for (const r of this.reverbInputs.values()) { try { r.input.disconnect(); } catch {} try { r.conv.disconnect(); } catch {} }
+    this.reverbInputs.clear();
   }
 }
 
 // Standalone per-track strip for offline chunk export (identical guitar amp/cab/chorus/echo/tone/pan DSP without MasterBus overhead).
-export function createChannelStrip(ctx, fx = {}, { dest, reverbIn = null, tapeCurve: tc = null, tubeCurve: tub = null, rig = null, bpm = 120 } = {}) {
+// `reverbFor(type)` (optional) returns the convolver input for "hall" | "room" | "plate" | "gated", so an offline
+// render can honour each channel's reverbType; without it every send goes to `reverbIn`.
+export function createChannelStrip(ctx, fx = {}, { dest, reverbIn = null, reverbFor = null, tapeCurve: tc = null, tubeCurve: tub = null, rig = null, bpm = 120 } = {}) {
   return MasterBus.prototype.createTrackChannel.call(
-    { ctx, tapeCurve: tc || tapeCurve(), tubeCurve: tub || tubeCurve(), input: dest, duck: dest, reverbIn },
+    { ctx, tapeCurve: tc || tapeCurve(), tubeCurve: tub || tubeCurve(), input: dest, duck: dest, reverbIn, reverbFor },
     fx,
     { dest, rig, bpm },
   );
 }
 
 // Track FX in canonical ranges: pan -1..1, the rest 0..1 (tone & sustain default to 0.5 neutral). Values > 1 read as %.
+// FX Rack fields: eqLow / eqMid / eqHigh -12..12 dB, punch -1..1, comp 0..1, lofi 0..1, width 0..2 (1 = natural),
+// reverbType "hall" | "room" | "plate" | "gated". They are written only when they differ from FX_DEFAULTS, so a
+// song that never touches the rack keeps its exact stored shape; resolveFx() gives the full object.
 export function normalizeFx(raw) {
   const f = raw && typeof raw === "object" ? raw : {};
-  const unit = (v, def = 0) => {
-    if (v === undefined || v === null || v === "") return def;
-    const x = fin(typeof v === "string" ? Number(v) : v, def);
-    return clamp(x > 1 ? x / 100 : x, 0, 1);
-  };
-  let pan = fin(typeof f.pan === "string" ? Number(f.pan) : f.pan, 0);
-  if (Math.abs(pan) > 1) pan /= 100;
-  return {
-    pan: clamp(pan, -1, 1),
+  const num = (v, def) => (v === undefined || v === null || v === "" ? def : fin(typeof v === "string" ? Number(v) : v, def));
+  const unit = (v, def = 0) => { const x = num(v, def); return clamp(x > 1 ? x / 100 : x, 0, 1); };
+  const signed = (v) => { let x = num(v, 0); if (Math.abs(x) > 1) x /= 100; return clamp(x, -1, 1); };
+  const out = {
+    pan: signed(f.pan),
     reverb: unit(f.reverb, 0),
     drive: unit(f.drive, 0),
     chorus: unit(f.chorus, 0),
@@ -362,7 +614,19 @@ export function normalizeFx(raw) {
     tone: unit(f.tone, 0.5),
     sustain: unit(f.sustain, 0.5),
   };
+  for (const k of ["eqLow", "eqMid", "eqHigh"]) { const db = clamp(num(f[k], 0), -12, 12); if (db !== 0) out[k] = db; }
+  const punch = signed(f.punch); if (punch !== 0) out.punch = punch;
+  const comp = unit(f.comp, 0); if (comp !== 0) out.comp = comp;
+  const lofi = unit(f.lofi, 0); if (lofi !== 0) out.lofi = lofi;
+  let width = num(f.width, 1); if (width > 2) width /= 100;
+  width = clamp(width, 0, 2); if (width !== 1) out.width = width;
+  const rt = typeof f.reverbType === "string" ? f.reverbType.trim().toLowerCase() : "";
+  if (rt !== "hall" && REVERB_TYPES.includes(rt)) out.reverbType = rt;
+  return out;
 }
+
+// Every one of the 15 FX parameters, normalized, with defaults filled in (what a channel strip actually applies).
+export const resolveFx = (raw) => ({ ...FX_DEFAULTS, ...normalizeFx(raw) });
 
 export function normalizeBus(raw) {
   const b = raw && typeof raw === "object" ? raw : {};

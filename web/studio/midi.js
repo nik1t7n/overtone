@@ -15,18 +15,18 @@ const DRUM_HIT_TICKS = PPQ / 16; // a short, crisp hit: 1/16 of a beat
 export const GM_PROGRAM_MAP = {
   piano: 0, felt: 0, epiano: 4, wurlitzer: 4, organ: 16, rock_organ: 18,
   pluck: 24, steel_guitar: 25, jazz_guitar: 26, eguitar: 27, postpunk_guitar: 27, rock_guitar: 29, metal_guitar: 30, synth_guitar: 30,
-  juno: 89, lead: 80, poly: 90, supersaw: 81, synthbrass: 62, acid303: 38, hyperlead: 81, fmbell: 10, chiptune: 80,
+  juno: 89, lead: 80, poly: 90, supersaw: 81, synth_plugin: 81, synthbrass: 62, acid303: 38, hyperlead: 81, fmbell: 10, chiptune: 80,
   sub808: 38, dist808: 38, synthbass: 38, reese: 39, funkbass: 36, rockbass: 34,
   strings: 48, violin: 40, cello: 42, flute: 73, sax: 65, brass: 61, choir: 52,
   harp: 46, kalimba: 108, koto: 107, marimba: 12,
 };
 
 // GM percussion key for every drum voice in studio/drums.js.
-export const GM_DRUM_MAP = { kick: 36, snare: 38, clap: 39, rim: 37, ch: 42, oh: 46, crash: 49, perc: 56, tom: 45 };
+export const GM_DRUM_MAP = { kick: 36, snare: 38, clap: 39, rim: 37, ch: 42, oh: 46, crash: 49, ride: 51, perc: 56, tom: 45 };
 
-// GM2 / GS drum-set program per kit (Standard 0, Power 16, Electronic 24, TR-808 25, Jazz 32, Brush 40).
+// GM2 / GS drum-set program per kit (Standard 0, Power 16, Electronic 24, TR-808 25, Jazz 32, Brush 40, Orchestra 48).
 // Plain GM players ignore it and use their one kit.
-const DRUM_KIT_PROGRAM = { lofi: 0, trap808: 25, rock: 16, house: 24, dnb: 0, metal: 16, synthwave: 24, phonk: 25, jazz: 40 };
+const DRUM_KIT_PROGRAM = { lofi: 0, trap808: 25, rock: 16, house: 24, dnb: 0, metal: 16, synthwave: 24, phonk: 25, jazz: 40, indie: 0, acoustic: 0, orchestral: 48 };
 
 // ---------------------------------------------------------------- bytes
 function vlq(n) {

@@ -25,18 +25,18 @@ MAX_NOTES_PER_LAYER = 4000
 MAX_HITS = 8000
 TRANSCRIBE_ORDER = ("drums", "bass", "guitar", "piano", "other")
 
-# Overtone's DRUM_VOICES (web/studio/drums.js): kick, snare, clap, rim, ch, oh, crash, perc, tom.
+# Overtone's DRUM_VOICES (web/studio/drums.js): kick, snare, clap, rim, ch, oh, crash, ride, perc, tom.
 GM_DRUM_VOICE = {
     35: "kick", 36: "kick",
     38: "snare", 40: "snare",
     37: "rim", 39: "clap",
     42: "ch", 44: "ch", 46: "oh",
     49: "crash", 52: "crash", 55: "crash", 57: "crash",
-    51: "ch", 59: "ch",  # ride keeps time like a closed hat; Overtone has no ride voice
+    51: "ride", 59: "ride",
     53: "perc",
     41: "tom", 43: "tom", 45: "tom", 47: "tom", 48: "tom", 50: "tom",
 }
-DRUM_VOICES = ("kick", "snare", "clap", "rim", "ch", "oh", "crash", "perc", "tom")
+DRUM_VOICES = ("kick", "snare", "clap", "rim", "ch", "oh", "crash", "ride", "perc", "tom")
 
 # Stem -> Song IR layer. The instrument is picked from the General MIDI program YourMT3 hears (see
 # instrument_for); "default" is used when the stem's programs fall outside its family.

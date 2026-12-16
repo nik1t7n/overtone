@@ -440,23 +440,31 @@ export function buildBassline({ chords, spanStart = 0, spanBeats = 16, style = "
 }
 
 // ---------------------------------------------------------------- drums
-export const DRUM_STYLES = ["jrock", "post_punk", "stadium_90s", "lofi", "house", "trap", "metal", "pop"];
+export const DRUM_STYLES = ["jrock", "post_punk", "stadium_90s", "lofi", "house", "trap", "metal", "pop", "boom_bap", "dnb", "jazz", "cinematic"];
 
-// One 16-step bar per style: [step, drum, accent] lists. Energy adds layers on top (see buildDrumGroove).
+// One 16-step bar per style. kick/snare/clap: main hits; ghosts: quiet snare on off-beat 16ths; hats: 4, 8 or 16 per
+// bar; open: open-hat steps from energy 60; lift: the cymbal a high-energy section (energy >= 82) rides instead of
+// the closed hat; rolls: hat ratchets on the turnaround; fill: how the last two beats of a section speak.
 const GROOVES = {
-  pop: { kick: [0, 8, 10], snare: [4, 12], ghosts: [7, 15], hats: 8, open: [14] },
-  jrock: { kick: [0, 7, 8, 10], snare: [4, 12], ghosts: [11], hats: 8, open: [14] },
-  post_punk: { kick: [0, 8, 10], snare: [4, 12], ghosts: [6], hats: 16, open: [], tomAccent: [14] },
-  stadium_90s: { kick: [0, 8, 9], snare: [4, 12], ghosts: [], hats: 8, open: [2, 6, 10, 14] },
-  lofi: { kick: [0, 7, 10], snare: [4, 12], ghosts: [14], hats: 8, open: [], rim: true },
-  house: { kick: [0, 4, 8, 12], clap: [4, 12], ghosts: [], hats: 16, open: [2, 6, 10, 14] },
-  trap: { kick: [0, 7, 11], snare: [8], clapOnSnare: true, ghosts: [], hats: 8, rolls: true, open: [] },
-  metal: { kick: [0, 2, 4, 6, 8, 10, 12, 14], snare: [4, 12], ghosts: [], hats: 8, open: [], ride: true },
+  pop: { kick: [0, 8, 10], snare: [4, 12], ghosts: [7, 15], hats: 8, open: [14], lift: "ride", fill: "rock" },
+  jrock: { kick: [0, 7, 8, 10], snare: [4, 12], ghosts: [3, 11, 15], hats: 8, open: [14], lift: "ride", fill: "rock" },
+  post_punk: { kick: [0, 8, 10], snare: [4, 12], ghosts: [7], hats: 16, open: [], tomAccent: [14], lift: "oh", fill: "rock" },
+  stadium_90s: { kick: [0, 8, 9], snare: [4, 12], ghosts: [], hats: 8, open: [2, 6, 10, 14], lift: "ride", fill: "rock" },
+  lofi: { kick: [0, 7, 10], snare: [4, 12], ghosts: [9, 15], hats: 8, open: [], rim: [14], fill: "sparse" },
+  house: { kick: [0, 4, 8, 12], clap: [4, 12], ghosts: [], hats: 16, open: [2, 6, 10, 14], fill: "clap" },
+  trap: { kick: [0, 7, 11], snare: [8], clapOnSnare: true, ghosts: [], hats: 8, rolls: true, open: [], fill: "roll" },
+  metal: { kick: [0, 2, 4, 6, 8, 10, 12, 14], snare: [4, 12], ghosts: [], hats: 8, open: [], lift: "ride", fill: "rock" },
+  boom_bap: { kick: [0, 7, 10], snare: [4, 12], ghosts: [3, 11, 15], hats: 8, open: [], fill: "sparse" },
+  dnb: { kick: [0, 10], snare: [4, 12], ghosts: [7, 9, 15], hats: 8, open: [], lift: "ride", dnbRoll: true, fill: "roll" },
+  jazz: { kick: [0, 8], feather: true, snare: [], ghosts: [3, 11, 14], hats: 0, open: [], ridePattern: [0, 4, 6, 8, 12, 14], footHat: [4, 12], fill: "jazz" },
+  cinematic: { kick: [0, 8], snare: [12], ghosts: [], hats: 4, open: [], tomAccent: [6, 10, 14], lift: "ride", fill: "toms" },
 };
+const GHOST_STYLES = new Set(["pop", "jrock", "post_punk", "lofi", "boom_bap", "jazz", "dnb"]);
 
 /**
- * Drum hits { step, drum, vel } for a span of sixteenth steps. energy 0..100 thickens hats, adds ghost notes,
- * opens hats and crashes the downbeat; fill (true, or the number of steps) closes the span with a tom/snare build.
+ * Drum hits { step, drum, vel, ratchet? } for a span of sixteenth steps. energy 0..100 thickens hats, adds ghost
+ * notes, opens hats, lifts the cymbal to a ride or open hat at 82 and up, crashes the downbeat; fill (true, or the
+ * number of steps) closes the span with a style-shaped turnaround over its last two beats.
  */
 export function buildDrumGroove({ spanStartStep = 0, spanSteps = 64, style = "pop", energy = 70, fill = false, stepsPerBar = 16, seed = "" } = {}) {
   const e = clamp(fin(energy, 70), 0, 100), spb = clamp(Math.round(fin(stepsPerBar, 16)), 4, 64);
@@ -467,49 +475,82 @@ export function buildDrumGroove({ spanStartStep = 0, spanSteps = 64, style = "po
   const jit = (v, amt = 4) => clamp(Math.round(v + (rand() * 2 - 1) * amt), 1, 127);
   const fillLen = fill === true ? Math.min(spb / 2, n) : clamp(Math.round(fin(fill, 0)), 0, n);
   const hits = new Map();
-  const put = (step, drum, v) => {
+  const put = (step, drum, v, ratchet = 0) => {
     if (step < 0 || step >= n) return;
     const k = `${step}:${drum}`, prev = hits.get(k);
-    if (!prev || prev.vel < v) hits.set(k, { step: s0 + step, drum, vel: clamp(Math.round(v), 1, 127) });
+    if (!prev || prev.vel < v) hits.set(k, { step: s0 + step, drum, vel: clamp(Math.round(v), 1, 127), ...(ratchet > 1 ? { ratchet: clamp(ratchet, 2, 4) } : {}) });
   };
   const base = 60 + e * 0.5; // 60..110
   const scale = spb / 16;
   const at = (barStart, s16) => barStart + Math.round(s16 * scale);
   const grooveEnd = n - fillLen;
+  const lifted = Boolean(g.lift) && e >= 82;
+  const ghostVel = () => clamp(jit(34 + (e - 35) * 0.25, 4), 34, 52);
   for (let bar = 0, bs = 0; bs < grooveEnd; bar++, bs += spb) {
     const inBar = (s16) => at(bs, s16) < grooveEnd;
-    // Kick: metal doubles to 16ths at peak energy; low energy keeps the downbeat pattern only.
+    // Kick: metal doubles to 16ths at peak energy; low energy keeps the downbeats only. Downbeats lead, pickups and
+    // the "and" sit lower, so the low end breathes instead of hammering.
     const kicks = st === "metal" && e >= 80 ? Array.from({ length: 16 }, (_, i) => i) : e < 30 ? g.kick.filter((s) => s % 8 === 0) : g.kick;
-    for (const s of kicks) if (inBar(s)) put(at(bs, s), "kick", jit(base + (s % 8 === 0 ? 10 : 0)));
-    for (const s of g.snare || []) if (inBar(s)) { put(at(bs, s), "snare", jit(base + 12, 3)); if (g.clapOnSnare && e >= 50) put(at(bs, s), "clap", jit(base, 3)); }
-    for (const s of g.clap || []) if (inBar(s)) put(at(bs, s), "clap", jit(base + 6, 3));
-    // Ghost notes: quiet snare (or rim on lofi) between the backbeats, from medium energy up.
-    if (e >= 35) for (const s of g.ghosts) if (inBar(s)) put(at(bs, s), g.rim ? "rim" : "snare", jit(28 + e * 0.12, 4));
-    // Hats: 8ths or 16ths by style and energy, accents on the beat, a softer "and"; open hats from 60 up.
-    const hatStep = g.hats === 16 || e >= 85 ? 1 : 2;
-    const hatDrum = g.ride && e >= 60 ? "perc" : "ch";
-    for (let s = 0; s < 16; s += hatStep) {
+    for (const s of kicks) {
       if (!inBar(s)) continue;
-      if (e >= 60 && g.open.includes(s)) { put(at(bs, s), "oh", jit(base - 18)); continue; }
-      const accent = s % 4 === 0 ? 0 : s % 2 === 0 ? -14 : -24;
-      put(at(bs, s), hatDrum, jit(base - 22 + accent, 6));
+      const accent = s % 8 === 0 ? 10 : s % 4 === 0 ? 2 : s % 2 === 0 ? -6 : -12;
+      put(at(bs, s), "kick", g.feather ? jit(36 + e * 0.12, 4) : jit(base + accent));
     }
-    // Trap rolls: the last beat of every other bar becomes a 16th roll that rises.
-    if (g.rolls && e >= 55 && bar % 2 === 1) for (let s = 12; s < 16; s++) if (inBar(s)) put(at(bs, s), "ch", jit(50 + (s - 12) * 12, 3));
-    for (const s of g.tomAccent || []) if (e >= 70 && inBar(s)) put(at(bs, s), "tom", jit(base - 6));
+    // Backbeat: beat 4 a touch harder than beat 2, like a drummer leaning into the bar line.
+    for (const s of g.snare || []) {
+      if (!inBar(s)) continue;
+      put(at(bs, s), "snare", jit(base + (s >= 12 ? 14 : 10), 3));
+      if (g.clapOnSnare && e >= 50) put(at(bs, s), "clap", jit(base, 3));
+    }
+    for (const s of g.clap || []) if (inBar(s)) put(at(bs, s), "clap", jit(base + 6, 3));
+    // Ghost notes: quiet snare strokes on off-beat 16ths, from medium energy up (34..52 velocity).
+    if (e >= 35) for (const s of g.ghosts) if (inBar(s)) put(at(bs, s), "snare", ghostVel());
+    for (const s of g.rim || []) if (e >= 35 && inBar(s)) put(at(bs, s), "rim", jit(40 + e * 0.15, 4));
+    if (g.ridePattern) {
+      // Jazz: the ride carries time (beats plus the skip notes), the hat foot closes on 2 and 4.
+      for (const s of g.ridePattern) if (inBar(s)) put(at(bs, s), "ride", jit(base - (s % 4 === 0 ? 14 : 26), 5));
+      for (const s of g.footHat) if (inBar(s)) put(at(bs, s), "ch", jit(42 + e * 0.1, 3));
+    } else if (lifted) {
+      // Chorus lift: 8ths on a ride (bell-ish accent on the beat) or a washy half-open hat instead of the closed hat.
+      for (let s = 0; s < 16; s += 2) if (inBar(s)) put(at(bs, s), g.lift, jit(base - (g.lift === "oh" ? 20 : 12) - (s % 4 === 0 ? 0 : 14), 5));
+    } else if (g.hats) {
+      // Hats: quarters, 8ths or 16ths by style and energy, accents on the beat, a softer "and"; open hats from 60 up.
+      const hatStep = g.hats === 4 ? 4 : g.hats === 16 || e >= 85 ? 1 : 2;
+      for (let s = 0; s < 16; s += hatStep) {
+        if (!inBar(s)) continue;
+        if (e >= 60 && g.open.includes(s)) { put(at(bs, s), "oh", jit(base - 18)); continue; }
+        const accent = s % 4 === 0 ? 0 : s % 2 === 0 ? -14 : -24;
+        put(at(bs, s), "ch", jit(base - 22 + accent, 6));
+      }
+    }
+    // Trap rolls: the last beat of every other bar turns into hat ratchets that rise (a 16th, a triplet, a 32nd).
+    if (g.rolls && e >= 55 && bar % 2 === 1) {
+      [[12, 2], [13, 0], [14, 3], [15, e >= 80 ? 4 : 2]].forEach(([s, r], i) => { if (inBar(s)) put(at(bs, s), "ch", jit(54 + i * 11, 3), r); });
+    }
+    // DnB: a short hat flick into every fourth bar.
+    if (g.dnbRoll && e >= 70 && bar % 4 === 3 && inBar(15)) put(at(bs, 15), lifted ? "ride" : "ch", jit(64, 3), 2);
+    for (const s of g.tomAccent || []) if (e >= (st === "cinematic" ? 40 : 70) && inBar(s)) put(at(bs, s), "tom", jit(base - 6 - (s === 14 ? 0 : 8)));
     // Crash on the first downbeat of the span, and every 4 bars at peak energy.
     if ((bar === 0 && e >= 60) || (e >= 85 && bar % 4 === 0)) put(at(bs, 0), "crash", jit(base));
   }
   if (fillLen > 0) {
-    // Fill: 16th tom/snare build in the last steps, rising in velocity, then a crash on the next downbeat is left
-    // to the following section.
+    // Turnaround over the last steps, rising into the next section (its crash belongs to that section).
     const f0 = n - fillLen;
     for (let s = f0; s < n; s++) {
-      const p = (s - f0 + 1) / fillLen;
-      const drum = st === "house" || st === "trap" ? (s % 2 ? "snare" : "clap") : (s - f0) < fillLen / 2 ? "snare" : "tom";
-      if (st === "lofi" && s % 2) continue;
-      put(s, drum, 55 + p * (40 + e * 0.25));
-      if (s % 4 === 0) put(s, "kick", base);
+      const i = s - f0, p = (i + 1) / fillLen, half = i < fillLen / 2;
+      const v = 55 + p * (40 + e * 0.25);
+      switch (g.fill) {
+        case "clap": put(s, s % 2 ? "snare" : "clap", v); break;
+        case "roll":
+          // Snare roll: steady 16ths that turn into ratchets near the end (trap and DnB build-ups).
+          put(s, "snare", v, p > 0.75 ? 3 : p > 0.5 ? 2 : 0);
+          break;
+        case "sparse": if (i % 2 === 0 || i === fillLen - 1) put(s, half ? "snare" : "tom", v - 6); break;
+        case "jazz": if (i % 3 !== 1) put(s, i % 3 === 0 ? "snare" : "tom", v - 10); break;
+        case "toms": put(s, half && i % 2 ? "snare" : "tom", v + 4); break;
+        default: put(s, half ? "snare" : "tom", half && i % 2 ? v - 14 : v);
+      }
+      if (s % 4 === 0) put(s, "kick", g.feather ? 50 : base);
     }
   }
   return [...hits.values()].sort((a, b) => a.step - b.step || a.drum.localeCompare(b.drum));

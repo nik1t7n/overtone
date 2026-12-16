@@ -11,7 +11,10 @@ export { critiqueSong } from "./critic.js";
 
 export const STORAGE_KEY = "studio.vibe.v1";
 export const DEFAULT_ENERGY = 70;
-const DRUM_SET = new Set(DRUM_VOICES);
+// "ride" is part of the shared drum contract; listing it here keeps old and new drum modules loading the same IR.
+const DRUM_SET = new Set([...DRUM_VOICES, "ride"]);
+// Kit ids a drum piece may borrow from: the loaded catalog plus the 12 studio kits of the shared contract.
+const PIECE_KITS = new Set(["lofi", "trap808", "rock", "house", "dnb", "metal", "synthwave", "phonk", "jazz", "indie", "acoustic", "orchestral"]);
 const MAX_COMMITS = 80;
 
 const num = (v, fallback) => (typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v)) ? Number(v) : fallback);
@@ -68,7 +71,88 @@ function cleanHit(h) {
   const step = num(h.step, NaN);
   const drum = str(h.drum).toLowerCase();
   if (!Number.isFinite(step) || !DRUM_SET.has(drum)) return null;
-  return { step: Math.max(0, Math.round(step)), drum, vel: clamp(Math.round(num(h.vel, 100)), 1, 127) };
+  const out = { step: Math.max(0, Math.round(step)), drum, vel: clamp(Math.round(num(h.vel, 100)), 1, 127) };
+  // Optional roll and micro-timing; left out at their defaults so existing hits and snapshots stay identical.
+  const ratchet = Math.round(num(h.ratchet, 1));
+  if (ratchet > 1) out.ratchet = clamp(ratchet, 2, 4);
+  const offset = Math.round(clamp(num(h.offset, 0), -0.45, 0.45) * 1000) / 1000;
+  if (offset !== 0) out.offset = offset;
+  return out;
+}
+
+// ---------------------------------------------------------------- drum pieces and synth patches
+// Per-voice drum sculpt (layer.drumPieces): only fields that differ from the neutral default are stored, so a
+// layer without sculpting has no drumPieces at all.
+const PIECE_NUM = { tune: [-12, 12, 0, 2], decay: [0.15, 2, 1, 3], punch: [-1, 1, 0, 3], drive: [0, 1, 0, 3], pan: [-1, 1, 0, 3], volume: [0, 1.5, 1, 3], room: [0, 1, null, 3] };
+const roundTo = (v, d) => Math.round(v * 10 ** d) / 10 ** d;
+
+function cleanPiece(raw) {
+  const p = raw && typeof raw === "object" ? raw : {};
+  const out = {};
+  const kit = str(p.kit).trim();
+  if (kit && (PIECE_KITS.has(kit) || DRUM_KIT_MAP[kit])) out.kit = kit;
+  for (const [k, [lo, hi, def, d]] of Object.entries(PIECE_NUM)) {
+    if (p[k] === undefined || p[k] === null || p[k] === "") continue;
+    const v = num(p[k], NaN);
+    if (!Number.isFinite(v)) continue;
+    const c = roundTo(clamp(v, lo, hi), d);
+    if (c !== def) out[k] = c;
+  }
+  if (p.muted === true) out.muted = true;
+  if (p.solo === true) out.solo = true;
+  const sample = str(p.customSampleId).trim().slice(0, 64);
+  if (sample) out.customSampleId = sample;
+  return out;
+}
+
+export function cleanDrumPieces(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [voice, piece] of Object.entries(raw)) {
+    const v = str(voice).toLowerCase();
+    if (!DRUM_SET.has(v)) continue;
+    const c = cleanPiece(piece);
+    if (Object.keys(c).length) out[v] = c;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+// 3xOsc synth patch (layer.synth): a preset id plus only the parameters the producer or the user changed. The synth
+// plugin resolves preset defaults at play time, so the IR never copies preset tables and never drifts from them.
+export const SYNTH_PRESET_IDS = ["supersaw", "sub_3xosc", "warm_juno", "acid_303", "pluck_arp", "reese_bass", "glass_bell", "hyper_lead", "chill_keys", "retro_brass"];
+const WAVES = ["sine", "triangle", "sawtooth", "square"];
+const FILTER_TYPES = ["lowpass", "bandpass", "highpass"];
+const LFO_TARGETS = ["cutoff", "pitch", "amp"];
+const OSC_SPEC = { wave: WAVES, octave: [-3, 3, 0], detune: [-100, 100, 1], level: [0, 1, 3] };
+const SYNTH_SPEC = {
+  osc1: OSC_SPEC, osc2: OSC_SPEC, osc3: OSC_SPEC,
+  unison: { voices: [1, 8, 0], detune: [0, 100, 1], spread: [0, 1, 3] },
+  filter: { type: FILTER_TYPES, cutoff: [20, 20000, 0], resonance: [0.1, 30, 2], envAmount: [-10000, 10000, 0] },
+  ampEnv: { attack: [0.001, 5, 3], decay: [0.001, 5, 3], sustain: [0, 1, 3], release: [0.001, 8, 3] },
+  filterEnv: { attack: [0.001, 5, 3], decay: [0.001, 5, 3], sustain: [0, 1, 3] },
+  lfo: { rate: [0.05, 20, 2], depth: [0, 1, 3], target: LFO_TARGETS },
+};
+export const SYNTH_GROUPS = Object.keys(SYNTH_SPEC);
+
+function cleanGroup(raw, spec) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [k, rule] of Object.entries(spec)) {
+    if (raw[k] === undefined || raw[k] === null || raw[k] === "") continue;
+    if (typeof rule[0] === "string") { const v = str(raw[k]).toLowerCase(); if (rule.includes(v)) out[k] = v; continue; }
+    const v = num(raw[k], NaN);
+    if (Number.isFinite(v)) out[k] = roundTo(clamp(v, rule[0], rule[1]), rule[2]);
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+export function cleanSynthPatch(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  const preset = str(raw.preset).trim().toLowerCase();
+  if (SYNTH_PRESET_IDS.includes(preset)) out.preset = preset;
+  for (const [g, spec] of Object.entries(SYNTH_SPEC)) { const c = cleanGroup(raw[g], spec); if (c) out[g] = c; }
+  return Object.keys(out).length ? out : null;
 }
 
 function cleanLayer(raw, index = 0) {
@@ -95,7 +179,7 @@ function cleanLayer(raw, index = 0) {
     id,
     name: str(l.name, id).slice(0, 40) || id,
     role: str(l.role, drums ? "drums" : "melody").slice(0, 24),
-    instrument: drums ? "drums" : normalizeInstrument(str(l.instrument, "piano")),
+    instrument: drums ? "drums" : l.instrument === "synth_plugin" ? "synth_plugin" : normalizeInstrument(str(l.instrument, "piano")),
     drumKit: drums ? (DRUM_KIT_MAP[l.drumKit] ? l.drumKit : "lofi") : null,
     locked: Boolean(l.locked), muted: Boolean(l.muted), solo: Boolean(l.solo),
     volume: clamp(num(l.volume, 0.8), 0, 1),
@@ -107,7 +191,15 @@ function cleanLayer(raw, index = 0) {
     stemUrl: l.sourceMode === "stem" ? str(l.stemUrl) : "",
     notes: drums ? [] : (Array.isArray(l.notes) ? l.notes.map(cleanNote).filter(Boolean) : []),
     drumHits: drums ? (Array.isArray(l.drumHits) ? l.drumHits.map(cleanHit).filter(Boolean) : []) : [],
+    ...optionalSound(l, drums),
   };
+}
+
+// drumPieces on drum layers and synth on note layers, only when they hold something.
+function optionalSound(l, drums) {
+  if (drums) { const pieces = cleanDrumPieces(l.drumPieces); return pieces ? { drumPieces: pieces } : {}; }
+  const synth = cleanSynthPatch(l.synth);
+  return synth ? { synth } : {};
 }
 
 function cleanSections(list) {
@@ -413,7 +505,11 @@ function lockedContentIn(ir, sp) {
 // Default sound for a generated part when the op names none.
 const VOICING_INSTRUMENT = { piano: "piano", felt: "felt", guitar_strum: "pluck", arpeggio: "harp", pad: "juno", power_chords: "rock_guitar", staccato_funk: "eguitar" };
 const BASS_INSTRUMENT = { root: "rockbass", eighth_rock: "rockbass", walking: "funkbass", house: "synthbass", sub_duck: "sub808", post_punk: "rockbass" };
-const STYLE_KIT = { jrock: "rock", post_punk: "rock", stadium_90s: "rock", lofi: "lofi", house: "house", trap: "trap808", metal: "metal", pop: "rock" };
+const STYLE_KIT = { jrock: "rock", post_punk: "rock", stadium_90s: "rock", lofi: "lofi", house: "house", trap: "trap808", metal: "metal", pop: "rock", boom_bap: "lofi", dnb: "dnb", jazz: "jazz", cinematic: "rock" };
+// Every channel FX key set_layer_fx passes to normalizeFx (the classic seven plus the FX Rack modules).
+const LAYER_FX_KEYS = ["pan", "reverb", "drive", "chorus", "delay", "tone", "sustain", "eqLow", "eqMid", "eqHigh", "punch", "comp", "lofi", "width", "reverbType"];
+const PIECE_KEYS = ["kit", ...Object.keys(PIECE_NUM), "muted", "solo", "customSampleId"];
+const titleCase = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 
 // Apply a song-patch. Returns { ir, applied, skipped, badges, message }. The input IR is not mutated.
 export function applyPatch(input, patch) {
@@ -791,10 +887,51 @@ export function applyPatch(input, patch) {
           if (!layer) throw new Error("no such layer");
           if (!guard(layer, op)) break;
           const picked = {};
-          for (const k of ["pan", "reverb", "drive", "chorus", "delay", "tone", "sustain"]) if (op[k] !== undefined) picked[k] = op[k];
-          if (!Object.keys(picked).length) throw new Error("give pan, reverb, drive, chorus, delay, tone or sustain");
+          for (const k of LAYER_FX_KEYS) if (op[k] !== undefined) picked[k] = op[k];
+          if (!Object.keys(picked).length) throw new Error(`give one of ${LAYER_FX_KEYS.join(", ")}`);
           layer.fx = normalizeFx({ ...layer.fx, ...picked });
           badges.push({ kind: "edit", text: `${layer.name} · fx`, layerId: layer.id });
+          applied.push(op); break;
+        }
+        case "set_drum_piece": {
+          const layer = find(op.layerId ?? op.layer);
+          if (!layer) throw new Error("no such layer");
+          if (!isDrumLayer(layer)) throw new Error("not a drum layer");
+          const voice = str(op.voice ?? op.drum).toLowerCase();
+          if (!DRUM_SET.has(voice)) throw new Error(`voice must be one of ${[...DRUM_SET].join(", ")}`);
+          if (!guard(layer, op)) break;
+          const pieces = { ...(layer.drumPieces || {}) };
+          if (op.reset === true) delete pieces[voice];
+          else {
+            const given = Object.fromEntries(PIECE_KEYS.filter((k) => op[k] !== undefined).map((k) => [k, op[k]]));
+            if (!Object.keys(given).length) throw new Error(`give reset or one of ${PIECE_KEYS.join(", ")}`);
+            // A value set back to its default (tune 0, muted false) clears that field instead of storing it.
+            const merged = { ...(pieces[voice] || {}), ...given };
+            for (const k of ["muted", "solo"]) if (merged[k] !== true) delete merged[k];
+            pieces[voice] = merged;
+          }
+          const clean = cleanDrumPieces(pieces);
+          if (clean) layer.drumPieces = clean; else delete layer.drumPieces;
+          badges.push({ kind: "edit", text: `${op.reset === true ? "Reset" : "Sculpted"} ${voice} on ${layer.name}`, layerId: layer.id });
+          applied.push(op); break;
+        }
+        case "set_synth_patch": {
+          const layer = find(op.layerId ?? op.layer);
+          if (!layer) throw new Error("no such layer");
+          if (isStem(layer) || isDrumLayer(layer)) throw new Error("synth patches go on note layers");
+          if (!guard(layer, op)) break;
+          const preset = op.preset !== undefined ? str(op.preset).trim().toLowerCase() : "";
+          if (op.preset !== undefined && !SYNTH_PRESET_IDS.includes(preset)) throw new Error(`preset must be one of ${SYNTH_PRESET_IDS.join(", ")}`);
+          const given = SYNTH_GROUPS.filter((g) => op[g] && typeof op[g] === "object");
+          if (!preset && !given.length && op.setInstrument !== true) throw new Error(`give preset or one of ${SYNTH_GROUPS.join(", ")}`);
+          // A new preset starts from its own defaults: earlier tweaks belong to the old sound and are dropped.
+          const base = preset && preset !== layer.synth?.preset ? { preset } : { ...(layer.synth || {}), ...(preset ? { preset } : {}) };
+          for (const g of given) base[g] = { ...(base[g] || {}), ...op[g] };
+          const synth = cleanSynthPatch(base);
+          if (synth) layer.synth = synth; else delete layer.synth;
+          if (op.setInstrument === true) layer.instrument = "synth_plugin";
+          const name = synth?.preset ? titleCase(synth.preset.replace(/_/g, " ")) : "3xOsc";
+          badges.push({ kind: "edit", text: `${name} synth on ${layer.name}`, layerId: layer.id });
           applied.push(op); break;
         }
         case "apply_groove": {

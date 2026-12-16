@@ -9,6 +9,9 @@ import { fromABC } from "./abc.js";
 import { midiBlob } from "./midi.js";
 import { prepareHum, transcribeHum } from "./hum.js";
 import { DrumMachine, DRUM_KITS, DRUM_KIT_MAP, DRUM_VOICES } from "./drums.js";
+import * as drumMod from "./drums.js";
+import { createDrumRack, pieceAudible, layerKits } from "./drum_rack_ui.js";
+import { buildPluginRackTabs, readFx, rackIsCustom } from "./plugin_rack_ui.js";
 import {
   VibeHistory, applyPatch, normalize, createSong, isDrums, isStem, meterBeats, totalBeats, timelineBeats, sectionSpans,
   songIrToAbc, songIrToCaption, songSeconds, keyToKeyscale, patchSummary, keyParts, findSection,
@@ -34,6 +37,9 @@ const ICON = {
   more: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="3.5" cy="8" r="1.3" fill="currentColor"/><circle cx="8" cy="8" r="1.3" fill="currentColor"/><circle cx="12.5" cy="8" r="1.3" fill="currentColor"/></svg>',
   chev: '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4.2 6.2 8 10l3.8-3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   chevR: '<svg class="vb-exp-arrow" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6.2 4.2 10 8l-3.8 3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  steps: '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect x="2" y="3" width="2.6" height="4" rx=".7" fill="currentColor"/><rect x="6.7" y="3" width="2.6" height="4" rx=".7" fill="currentColor" opacity=".35"/><rect x="11.4" y="3" width="2.6" height="4" rx=".7" fill="currentColor"/><rect x="2" y="9" width="2.6" height="4" rx=".7" fill="currentColor" opacity=".35"/><rect x="6.7" y="9" width="2.6" height="4" rx=".7" fill="currentColor"/><rect x="11.4" y="9" width="2.6" height="4" rx=".7" fill="currentColor" opacity=".35"/></svg>',
+  updown: '<svg class="fx-inst-chev" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M4.5 6.2 8 2.8l3.5 3.4M4.5 9.8 8 13.2l3.5-3.4" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  arrowR: '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M3 8h9.5M8.8 4.2 12.6 8l-3.8 3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   fx: '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="5.5" cy="4.5" r="1.6" fill="var(--surface)" stroke="currentColor" stroke-width="1.35"/><circle cx="10.5" cy="8" r="1.6" fill="var(--surface)" stroke="currentColor" stroke-width="1.35"/><circle cx="6.5" cy="11.5" r="1.6" fill="var(--surface)" stroke="currentColor" stroke-width="1.35"/></svg>',
 };
 
@@ -42,6 +48,21 @@ const layerColor = (i) => cssVar(LAYER_VARS[i % LAYER_VARS.length]);
 const layerLabel = (l) => (isDrums(l) ? DRUM_KIT_MAP[l.drumKit]?.label : INSTRUMENT_MAP[l.instrument]?.label) || l.instrument;
 const titleCase = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
 const fmt = (s) => { s = Math.max(0, Math.round(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+
+// Studio drum samples decode per context; live playback and every offline render chunk load the kits they use first.
+// A drums.js without sample support simply keeps synthesizing (the call is a no-op).
+const preloadKits = (ctx, kits) => {
+  const f = drumMod.preloadDrumSamples;
+  if (typeof f !== "function" || !ctx || !kits?.size) return Promise.resolve();
+  try { return Promise.resolve(f(ctx, [...kits])).catch(() => {}); } catch { return Promise.resolve(); }
+};
+const songKits = (song, audible = null) => {
+  const out = new Set();
+  for (const l of song?.layers || []) if (isDrums(l) && (!audible || audible(l))) for (const k of layerKits(l)) out.add(k);
+  return out;
+};
+// Per-hit drum options: the piece sculpt (kit swap, tune, decay, punch, drive, pan, volume, room, one-shot) and a roll.
+const drumOpts = (layer, ev, stepSec) => ({ piece: layer?.drumPieces?.[ev.drum] || null, ratchet: ev.ratchet || 1, stepSec });
 
 // ---------------------------------------------------------------- playback
 class MixEngine {
@@ -53,11 +74,11 @@ class MixEngine {
     this.events = ir.layers.map((l) => {
       if (isStem(l)) return { id: l.id, stem: true, url: l.stemUrl, offset: l.offsetSec || 0, list: [] };
       const sw = l.swing * 0.125; // beats an off-sixteenth is pushed at full swing
-      if (isDrums(l)) return { id: l.id, drum: true, list: l.drumHits.map((h) => ({ beat: h.step / 4 + (h.step % 2 ? sw : 0), drum: h.drum, vel: h.vel })).sort((a, b) => a.beat - b.beat) };
+      if (isDrums(l)) return { id: l.id, drum: true, list: l.drumHits.map((h) => ({ beat: Math.max(0, h.step / 4 + (h.step % 2 ? sw : 0) + (Number(h.offset) || 0) / 4), drum: h.drum, vel: h.vel, ratchet: h.ratchet || 1 })).sort((a, b) => a.beat - b.beat) };
       return { id: l.id, drum: false, list: l.notes.map((n) => { const s16 = n.start * 4; const off = Math.abs(s16 - Math.round(s16)) < 1e-6 && Math.round(s16) % 2 ? sw : 0; return { beat: n.start + off, dur: n.dur, pitch: n.pitch, vel: n.vel }; }).sort((a, b) => a.beat - b.beat) };
     });
     this.bpb = bpb;
-    if (this.ctx) this.syncChannels();
+    if (this.ctx) { this.syncChannels(); preloadKits(this.ctx, songKits(ir)); }
   }
 
   get length() { return this.ir ? timelineBeats(this.ir) : 0; }
@@ -69,6 +90,7 @@ class MixEngine {
     this.ctx = sound.ensure();
     this.drums = new DrumMachine(this.ctx, sound.comp);
     this.syncChannels();
+    if (this.ir) preloadKits(this.ctx, songKits(this.ir));
     return this.ctx;
   }
 
@@ -119,6 +141,7 @@ class MixEngine {
     const ctx = this.ensure();
     sound.resume();
     sound.preload().catch(() => {});
+    preloadKits(ctx, songKits(this.ir, (l) => this.audible(l)));
     if (!this.length) return;
     const r = this.range();
     if (fromBeat < r.start || fromBeat >= r.end) fromBeat = r.start;
@@ -200,11 +223,13 @@ class MixEngine {
     for (let i = lo; i < list.length && list[i].beat < w1 - 1e-9; i++) {
       const ev = list[i], when = base + ev.beat * spb;
       if (when < this.ctx.currentTime - 0.01) continue;
-      if (track.drum) this.drums.trigger(ch.dc, ev.drum, when, ev.vel);
-      else {
+      if (track.drum) {
+        if (!pieceAudible(layer, ev.drum)) continue;
+        this.drums.trigger(ch.dc, ev.drum, when, ev.vel, drumOpts(layer, ev, spb / 4));
+      } else {
         const end = Math.min(ev.beat + ev.dur, this.range().end);
         const eff = effectiveLayerFx(layer.instrument, layer.fx);
-        sound.note(ev.pitch, when, Math.max(0.05, (end - ev.beat) * spb * 0.98), ev.vel / 127, layer.instrument, ch.gain, { sustain: eff.sustain });
+        sound.note(ev.pitch, when, Math.max(0.05, (end - ev.beat) * spb * 0.98), ev.vel / 127, layer.instrument, ch.gain, { sustain: eff.sustain, synth: layer.synth || null });
       }
     }
   }
@@ -230,6 +255,7 @@ export function createVibe(hooks) {
   const history = new VibeHistory();
   let ir = history.working;
   let pendingRollEdit = null;
+  let rack = null, rackLayerId = null, pendingDrumEdit = null; // Drum Rack (see openDrumRack)
   let stemJob = null;     // { text } while a split or stem download runs
   let caps = { stems: false };
   const jobs = new Map(); // Studio Lego / Repaint jobs in flight: id -> { id, task, branch, startedAt, status, meta }
@@ -323,6 +349,7 @@ export function createVibe(hooks) {
   function render() {
     if (!busLive) sound.setBus(ir.bus);
     renderTransport(); renderRuler(); renderLanes(); renderVibe(); renderAb(); renderDsp(); drawPlayhead(engine.pos);
+    syncDrumRack();
   }
 
   function renderTransport() {
@@ -696,6 +723,13 @@ export function createVibe(hooks) {
       bottom.append(a);
     }
     if (isStem(l) && (l.kind === "repaint" || l.kind === "cover") && caps.stems) bottom.append(btn("vb-mini", "Stems", () => resplit(l)));
+    if (isDrums(l)) {
+      const fxBtn = btn("icon-btn vb-fx-btn", ""); fxBtn.innerHTML = ICON.fx; fxBtn.title = "Kit & Drum Rack"; fxBtn.setAttribute("aria-label", `${l.name} kit and drum rack`);
+      fxBtn.onclick = (e) => openFxPopover(l.id, e.currentTarget);
+      const steps = btn("icon-btn vb-inspect", ""); steps.innerHTML = ICON.steps; steps.title = "Drum Rack"; steps.setAttribute("aria-label", `Open ${l.name} in the Drum Rack`);
+      steps.onclick = () => openDrumRack(l.id);
+      bottom.append(fxBtn, steps);
+    }
     if (!isDrums(l) && !isStem(l)) {
       const fxBtn = btn(`icon-btn vb-fx-btn${hasCustomFx(l) ? " has-fx" : ""}`, "");
       fxBtn.innerHTML = ICON.fx; fxBtn.title = "Tone & FX"; fxBtn.setAttribute("aria-label", `${l.name} tone and effects`);
@@ -707,7 +741,8 @@ export function createVibe(hooks) {
     head.append(top, bottom);
     const clip = el("canvas", "vb-clip");
     clip.onpointerdown = (e) => { const b = clip.getBoundingClientRect(); engine.seek(((e.clientX - b.left) / b.width) * timelineBeats(ir)); };
-    if (!isDrums(l) && !isStem(l)) clip.ondblclick = () => hooks.openLayerInRoll(structuredClone(l), structuredClone(ir));
+    if (isDrums(l)) clip.ondblclick = () => openDrumRack(l.id);
+    else if (!isStem(l)) clip.ondblclick = () => hooks.openLayerInRoll(structuredClone(l), structuredClone(ir));
     lane.append(head, clip);
     return lane;
   }
@@ -872,6 +907,7 @@ export function createVibe(hooks) {
 
   let scrubBeat = null; // non-null while dragging the Energy Wave playhead so rAF ticks never fight the pointer
   function drawPlayhead(beat) {
+    if (rack?.open) rack.setPlayheadBeat(beat);
     if (scrubBeat != null) return;
     const bpb = meterBeats(ir.meter), bar = Math.floor(beat / bpb) + 1, inBar = Math.floor(beat % bpb) + 1;
     $("vb-pos").textContent = `Bar ${bar}.${inBar}`;
@@ -1230,7 +1266,7 @@ export function createVibe(hooks) {
         lock.onclick = (e) => { e.stopPropagation(); editLayer(id, (y) => { y.locked = !y.locked; }); };
         t.oncontextmenu = (e) => {
           const x = ir.layers.find((y) => y.id === id);
-          if (!x || isDrums(x) || isStem(x)) return;
+          if (!x || isStem(x)) return;
           e.preventDefault();
           openFxPopover(id, t);
         };
@@ -1243,7 +1279,8 @@ export function createVibe(hooks) {
           if (e.altKey) return;
           editLayer(id, (y) => { y.muted = !y.muted; });
           const x = ir.layers.find((y) => y.id === id); if (!x) return;
-          if (!isStem(x) && !isDrums(x)) hooks.openLayerInRoll(structuredClone(x), structuredClone(ir)); else hooks.showStudio?.();
+          if (isDrums(x)) openDrumRack(id);
+          else if (!isStem(x)) hooks.openLayerInRoll(structuredClone(x), structuredClone(ir)); else hooks.showStudio?.();
         };
         t.onkeydown = (e) => {
           if (e.target !== t) return;
@@ -1266,13 +1303,13 @@ export function createVibe(hooks) {
       const instText = isStem(l) ? l.name : layerLabel(l) || l.name;
       const numHint = i < 9 ? ` · ${i + 1}` : "";
       const bodyHint = `${instText}${numHint} · Click mute · 2× edit`;
-      const fxHint = "Tone & FX · amp, chorus, echo";
+      const fxHint = isDrums(l) ? "Kit & Drum Rack" : "Tone, FX Rack & Synth";
       const soloHint = l.solo ? "Exit solo · Shift+click multi" : "Solo only this · ⌥Click";
       const lockHint = l.locked ? "Unlock for Producer" : "Lock from Producer";
       const fxBtn = t.querySelector(".tile-fx");
       const soloBtn = t.querySelector(".tile-solo");
       const lock = t.querySelector(".tile-lock");
-      fxBtn.hidden = !melodic;
+      fxBtn.hidden = isStem(l);
       // Avoid clipping CSS tooltips inside a scrollable 11+ track box: use native title there, calm data-tip otherwise.
       if (many) {
         delete mainEl.dataset.tip; delete mainEl.dataset.tipPos; mainEl.title = bodyHint;
@@ -1446,10 +1483,7 @@ export function createVibe(hooks) {
     menu.replaceChildren();
     if (isDrums(l)) {
       for (const k of DRUM_KITS) menu.append(menuItem(k.label, k.id === l.drumKit, () => {
-        engine.ensure(); const ch = engine.drums.channel(k.id, 0.8);
-        const t = engine.ctx.currentTime + 0.03;
-        engine.drums.trigger(ch, "kick", t, 115); engine.drums.trigger(ch, "ch", t + 0.18, 90); engine.drums.trigger(ch, "snare", t + 0.36, 110);
-        setTimeout(() => engine.drums.disconnect(ch), 1500);
+        previewKit(k.id);
         editLayer(l.id, (x) => { x.drumKit = k.id; }, `Switch ${l.name} to ${k.label}`);
         menu.hidePopover();
       }));
@@ -1483,28 +1517,48 @@ export function createVibe(hooks) {
     if (!l || isDrums(l) || isStem(l) || !l.fx) return false;
     const f = normalizeFx(l.fx);
     return f.drive > 0.005 || f.chorus > 0.005 || f.delay > 0.005 || f.reverb > 0.005
-      || Math.abs(f.pan) > 0.005 || Math.abs(f.tone - 0.5) > 0.01 || Math.abs(f.sustain - 0.5) > 0.01;
+      || Math.abs(f.pan) > 0.005 || Math.abs(f.tone - 0.5) > 0.01 || Math.abs(f.sustain - 0.5) > 0.01 || rackIsCustom(l.fx);
   }
+  // The layer popover: instrument (or kit) on top, then Tone | FX Rack | Synth for note layers, or the Drum Rack
+  // shortcut for drums. Sliders play live and commit one version on release.
+  let fxPop = null; // { layerId, renderPop, anchor } while open
   function openFxPopover(layerId, anchor) {
     const pop = $("fx-pop");
     const layer = ir.layers.find((x) => x.id === layerId);
-    if (!pop || !layer || isDrums(layer) || isStem(layer)) return;
+    if (!pop || !layer || isStem(layer)) return;
+    const place = () => {
+      const r = (fxPop?.anchor?.isConnected ? fxPop.anchor : anchor).getBoundingClientRect();
+      const w = pop.offsetWidth || 300, h = pop.offsetHeight || 340;
+      const left = Math.max(12, Math.min(r.left, innerWidth - w - 12));
+      const top = r.bottom + 8 + h <= innerHeight - 12 ? r.bottom + 8 : Math.max(12, Math.min(r.top - h - 8, innerHeight - h - 12));
+      pop.style.left = `${left}px`;
+      pop.style.top = `${top}px`;
+    };
     const renderPop = () => {
       const l = ir.layers.find((x) => x.id === layerId);
-      if (!l) { try { pop.hidePopover(); } catch {} return; }
+      if (!l || isStem(l)) { try { pop.hidePopover(); } catch {} return; }
+      pop.replaceChildren();
+      pop.classList.toggle("is-drums", isDrums(l));
+      const head = el("div", "fx-head");
+      head.append(el("b", "", l.name));
+
+      if (isDrums(l)) {
+        pop.classList.remove("is-wide");
+        const kitWrap = el("div", "fx-inst-wrap");
+        const kitSel = el("select", "fx-inst"); kitSel.setAttribute("aria-label", `${l.name} kit`);
+        for (const k of DRUM_KITS) { const o = new Option(k.label, k.id); if (k.id === l.drumKit) o.selected = true; kitSel.append(o); }
+        kitSel.onchange = () => { const k = DRUM_KIT_MAP[kitSel.value]; previewKit(kitSel.value); editLayer(layerId, (x) => { x.drumKit = kitSel.value; }, `Switch ${l.name} to ${k?.label || kitSel.value}`); };
+        kitWrap.append(kitSel);
+        kitWrap.insertAdjacentHTML("beforeend", ICON.updown);
+        const open = btn("prk-open-rack", "Open Drum Rack", () => { try { pop.hidePopover(); } catch {} openDrumRack(layerId); });
+        open.insertAdjacentHTML("beforeend", ICON.arrowR);
+        pop.append(head, kitWrap, open);
+        return;
+      }
+
       const instId = normalizeInstrument(l.instrument);
       const eff = effectiveLayerFx(instId, l.fx);
-      let live = { ...eff };
-      pop.replaceChildren();
-
-      const head = el("div", "fx-head");
-      const title = el("b", "", l.name);
-      const reset = btn("fx-reset", "Reset", () => {
-        editLayer(layerId, (x) => { x.fx = normalizeFx({}); }, `Reset ${l.name} tone`);
-        renderPop();
-      });
-      head.append(title, reset);
-
+      head.append(btn("fx-reset", "Reset", () => { editLayer(layerId, (x) => { x.fx = normalizeFx({}); }, `Reset ${l.name} tone`); renderPop(); }));
       const instWrap = el("div", "fx-inst-wrap");
       const sel = el("select", "fx-inst");
       sel.setAttribute("aria-label", `${l.name} instrument`);
@@ -1525,55 +1579,170 @@ export function createVibe(hooks) {
         renderPop();
       };
       instWrap.append(sel);
-      instWrap.insertAdjacentHTML("beforeend", '<svg class="fx-inst-chev" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M4.5 6.2 8 2.8l3.5 3.4M4.5 9.8 8 13.2l3.5-3.4" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>');
+      instWrap.insertAdjacentHTML("beforeend", ICON.updown);
 
-      const grid = el("div", "fx-grid");
-      const defs = [
-        { k: "drive", label: "Drive", min: 0, max: 100, fmt: (v) => `${Math.round(v * 100)}%` },
-        { k: "chorus", label: "Chorus", min: 0, max: 100, fmt: (v) => `${Math.round(v * 100)}%` },
-        { k: "delay", label: "Echo", min: 0, max: 100, fmt: (v) => `${Math.round(v * 100)}%` },
-        { k: "reverb", label: "Space", min: 0, max: 100, fmt: (v) => `${Math.round(v * 100)}%` },
-        { k: "sustain", label: "Ring", min: 0, max: 100, fmt: (v) => `${Math.round(v * 100)}%` },
-        { k: "tone", label: "Tone", min: 0, max: 100, fmt: (v) => `${Math.round(v * 100)}%` },
-        { k: "pan", label: "Pan", min: -100, max: 100, fmt: (v) => { const n = Math.round(v * 100); return n === 0 ? "C" : n < 0 ? `L${-n}` : `R${n}`; } },
-      ];
-      for (const d of defs) {
-        const row = el("label", "fx-row");
-        const lbl = el("span", "", d.label);
-        const inp = el("input"); inp.type = "range"; inp.min = String(d.min); inp.max = String(d.max); inp.step = "1";
-        const out = el("output", "", "");
-        const set = (v) => {
-          const pct = Math.round(v * 100);
-          inp.value = String(pct);
-          const norm = ((pct - d.min) / (d.max - d.min)) * 100;
-          inp.style.setProperty("--v", `${norm.toFixed(1)}%`);
-          out.textContent = d.fmt(v);
-        };
-        set(live[d.k]);
-        inp.oninput = () => {
+      const tabs = buildPluginRackTabs({
+        layer: l,
+        fx: { ...readFx(l.fx), ...eff },
+        synth: l.synth || null,
+        onFxChange: (next, { commit = false, label = null } = {}) => {
           leaveAb();
-          const val = Number(inp.value) / 100;
-          live = { ...live, [d.k]: val };
-          set(val);
-          const cur = ir.layers.find((x) => x.id === layerId);
-          if (cur) { cur.fx = { ...live }; engine.channels.get(layerId)?.strip?.setFx(live); }
-        };
-        inp.onchange = () => editLayer(layerId, (x) => { x.fx = normalizeFx(live); }, `${l.name} ${d.label.toLowerCase()}`);
-        row.append(lbl, inp, out);
-        grid.append(row);
-      }
-      pop.append(head, instWrap, grid);
+          if (!commit) {
+            const cur = ir.layers.find((x) => x.id === layerId);
+            if (cur) { cur.fx = { ...next }; engine.channels.get(layerId)?.strip?.setFx(next); }
+            return;
+          }
+          editLayer(layerId, (x) => { x.fx = normalizeFx(next); }, label || `${l.name} FX`);
+        },
+        onSynthChange: (patch, { commit = false, label = null, setInstrument = false } = {}) => {
+          leaveAb();
+          if (!commit) { const cur = ir.layers.find((x) => x.id === layerId); if (cur) cur.synth = patch; return; }
+          editLayer(layerId, (x) => { x.synth = patch; if (setInstrument) x.instrument = "synth_plugin"; }, label || `${l.name} synth`);
+          if (setInstrument) { renderPop(); auditionSynth(layerId, patch); }
+        },
+        onAudition: (patch) => auditionSynth(layerId, patch),
+        onTabChange: (tab) => { pop.classList.toggle("is-wide", tab !== "tone"); if (pop.matches(":popover-open")) requestAnimationFrame(place); },
+      });
+      pop.append(head, instWrap, tabs);
     };
 
+    fxPop = { layerId, renderPop, anchor };
+    pop.ontoggle = (e) => { if (e.newState === "closed") fxPop = null; };
     renderPop();
     try { pop.showPopover(); } catch {}
-    const r = anchor.getBoundingClientRect();
-    const w = pop.offsetWidth || 300, h = pop.offsetHeight || 340;
-    const left = Math.max(12, Math.min(r.left, innerWidth - w - 12));
-    const top = r.bottom + 8 + h <= innerHeight - 12 ? r.bottom + 8 : Math.max(12, r.top - h - 8);
-    pop.style.left = `${left}px`;
-    pop.style.top = `${top}px`;
+    place();
   }
+  // Re-draw an open popover after a change from outside it (the Producer, undo).
+  function refreshFxPop() {
+    const pop = $("fx-pop");
+    if (fxPop && pop?.matches(":popover-open")) fxPop.renderPop();
+  }
+  // A short phrase on the layer's own strip, so the FX Rack is heard on the synth too.
+  function auditionSynth(layerId, patch) {
+    engine.ensure(); sound.resume(); engine.syncChannels();
+    const out = engine.channels.get(layerId)?.strip?.input || null;
+    const t = engine.ctx.currentTime + 0.04;
+    [48, 55, 60, 64].forEach((p, i) => sound.note(p, t + i * 0.12, 0.34, 0.78, "synth_plugin", out, { synth: patch }));
+  }
+
+  // ---------- Drum Rack: a step sequencer for one drum layer, over the workspace (Vibe or Studio)
+  const centerEl = root?.closest("main") || document.querySelector("main.center") || document.querySelector(".center");
+  const rackHost = el("section", "dr-panel"); rackHost.id = "drum-rack"; rackHost.setAttribute("aria-label", "Drum Rack"); rackHost.hidden = true;
+  centerEl?.append(rackHost);
+  const auditionChannels = new Map(); // kit -> drum channel used for auditions
+  function previewKit(kitId) {
+    engine.ensure(); sound.resume();
+    preloadKits(engine.ctx, new Set([kitId]));
+    const ch = engine.drums.channel(kitId, 0.8);
+    const t = engine.ctx.currentTime + 0.03;
+    engine.drums.trigger(ch, "kick", t, 115); engine.drums.trigger(ch, "ch", t + 0.18, 90); engine.drums.trigger(ch, "snare", t + 0.36, 110);
+    setTimeout(() => engine.drums.disconnect(ch), 1500);
+  }
+  function auditionDrum(voice, vel = 110, { kit = null, piece = null } = {}) {
+    const l = ir.layers.find((x) => x.id === rackLayerId);
+    engine.ensure(); sound.resume();
+    const k = kit || l?.drumKit || "lofi";
+    const kits = new Set([k]); if (piece?.kit) kits.add(piece.kit);
+    preloadKits(engine.ctx, kits);
+    let ch = auditionChannels.get(k);
+    if (!ch) { ch = engine.drums.channel(k, 0.8); auditionChannels.set(k, ch); }
+    ch.input.gain.setTargetAtTime(Math.max(0.2, l?.volume ?? 0.8), engine.ctx.currentTime, 0.01);
+    const p = piece ? { ...piece, muted: false, solo: false } : null;
+    engine.drums.trigger(ch, voice, engine.ctx.currentTime + 0.012, vel, { piece: p, ratchet: 1, stepSec: 15 / (ir.bpm || 120) });
+  }
+  async function loadDrumSample(voice, file) {
+    const decode = drumMod.decodeCustomDrumSample;
+    if (typeof decode !== "function") throw new Error("Custom one-shots need the updated drum engine");
+    if (file.size > 15 * 1024 * 1024) throw new Error("That file is too large for a one-shot");
+    const ctx = engine.ensure();
+    const bytes = await file.arrayBuffer();
+    let h = 0x811c9dc5;
+    for (const c of `${file.name}|${file.size}|${file.lastModified}`) { h ^= c.charCodeAt(0); h = Math.imul(h, 0x01000193) >>> 0; }
+    const id = `user-${h.toString(36)}`;
+    await decode(ctx, id, bytes, { name: file.name });
+    return id;
+  }
+  const rackCtx = {
+    layer: () => ir.layers.find((x) => x.id === rackLayerId) || null,
+    song: () => ir,
+    layers: () => ir.layers,
+    edit(fn) {
+      leaveAb();
+      const l = rackCtx.layer(); if (!l) return;
+      fn(l);
+      pendingDrumEdit = l.name;
+      engine.setSong(ir);
+    },
+    save() { if (!rackCtx.layer()) return; setWorking(ir, { quiet: true }); drawClips(); },
+    commit(label) { leaveAb(); pendingDrumEdit = null; setWorking(ir, { commit: label }); },
+    setKit(kitId) {
+      const l = rackCtx.layer(); if (!l || l.drumKit === kitId) return;
+      previewKit(kitId);
+      editLayer(l.id, (x) => { x.drumKit = kitId; }, `Switch ${l.name} to ${DRUM_KIT_MAP[kitId]?.label || kitId}`);
+    },
+    audition: auditionDrum,
+    previewKit,
+    loadSample: loadDrumSample,
+    switchLayer(id) {
+      const l = ir.layers.find((x) => x.id === id); if (!l) return;
+      if (isDrums(l)) { openDrumRack(id); return; }
+      closeDrumRack();
+      if (!isStem(l)) hooks.openLayerInRoll(structuredClone(l), structuredClone(ir));
+    },
+    close: () => closeDrumRack(),
+    toast: (t) => hooks.toast(t),
+  };
+  function commitDrumEdits() {
+    if (!pendingDrumEdit) return null;
+    const name = pendingDrumEdit; pendingDrumEdit = null;
+    leaveAb();
+    return setWorking(ir, { commit: `Edit ${name} in Drum Rack` });
+  }
+  function openDrumRack(layerId) {
+    const l = ir.layers.find((x) => x.id === layerId);
+    if (!l || !isDrums(l)) return false;
+    leaveAb();
+    if (rackLayerId && rackLayerId !== layerId) commitDrumEdits();
+    try { menu.hidePopover(); } catch {}
+    try { $("fx-pop")?.hidePopover(); } catch {}
+    hooks.showTracks?.(); // the Piano Roll steps aside; it comes back when a melodic layer is opened
+    const fresh = !rack?.open;
+    rackLayerId = layerId;
+    rack ||= createDrumRack(rackHost, rackCtx);
+    rackHost.hidden = false;
+    centerEl?.classList.add("has-drum-rack");
+    engine.ensure();
+    rack.mount();
+    if (fresh && engine.playing) rack.showBeat(engine.pos);
+    return true;
+  }
+  function closeDrumRack({ commit = true } = {}) {
+    if (!rackLayerId) return;
+    if (commit) commitDrumEdits(); else pendingDrumEdit = null;
+    rackLayerId = null;
+    rack?.destroy();
+    rackHost.hidden = true;
+    centerEl?.classList.remove("has-drum-rack");
+    requestAnimationFrame(() => { drawClips(); drawPlayhead(engine.pos); if (ir.layers.length) renderWave(); });
+  }
+  function syncDrumRack() {
+    if (!rackLayerId) return;
+    const l = rackCtx.layer();
+    if (!l || !isDrums(l)) { closeDrumRack({ commit: false }); return; }
+    rack?.render();
+  }
+  // The Piano Roll or the Cover panel opening elsewhere closes the rack; Escape closes it too.
+  const rackWatch = new MutationObserver(() => {
+    if (rackLayerId && ($("roll-drawer")?.hidden === false || $("cover-panel")?.hidden === false)) closeDrumRack();
+  });
+  for (const id of ["roll-drawer", "cover-panel"]) if ($(id)) rackWatch.observe($(id), { attributes: true, attributeFilter: ["hidden"] });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !rackLayerId) return;
+    const t = e.target;
+    if (t?.closest?.("input:not([type=range]), textarea, select, [contenteditable=true]") || document.querySelector(":popover-open, dialog[open]")) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    closeDrumRack();
+  }, true);
 
   function openLayerMenu(l, anchor) {
     menu.replaceChildren();
@@ -1585,6 +1754,7 @@ export function createVibe(hooks) {
     };
     const melodic = !isStem(l) && !isDrums(l);
     if (melodic) item("Tone & FX...", () => openFxPopover(l.id, anchor));
+    if (isDrums(l)) item("Drum Rack...", () => openDrumRack(l.id));
     if (!isStem(l)) item("Duplicate", () => runOps([{ op: "duplicate_layer", layerId: l.id }], `Duplicate ${l.name}`));
     if (melodic) {
       item("Octave +1", () => runOps([{ op: "transpose", layerId: l.id, semitones: 12 }], `${l.name} up an octave`), { locks: true });
@@ -2044,7 +2214,7 @@ export function createVibe(hooks) {
       if (!track) continue;
       if (isDrums(l)) {
         for (const ev of track.list) {
-          if (ev.beat < L) drumEvs.push({ t: lead + ev.beat * spb, kit: l.drumKit, vol: l.volume, drum: ev.drum, vel: ev.vel });
+          if (ev.beat < L && pieceAudible(l, ev.drum)) drumEvs.push({ t: lead + ev.beat * spb, layerId: l.id, kit: l.drumKit, vol: l.volume, drum: ev.drum, vel: ev.vel, opts: drumOpts(l, ev, spb / 4), kits: layerKits(l) });
         }
       } else {
         const duck = isDuckInstrument(l.instrument);
@@ -2058,6 +2228,7 @@ export function createVibe(hooks) {
               inst: l.instrument,
               vol: l.volume * 1.1,
               fx: l.fx,
+              synth: l.synth || null,
               duck,
             });
           }
@@ -2091,6 +2262,7 @@ export function createVibe(hooks) {
     const renderGroup = async (cStart, lenSec, groupNotes, groupDrums, outL, outR) => {
       if (!groupNotes.length && !groupDrums.length) return;
       const off = new OfflineAudioContext(2, Math.ceil(lenSec * SR), SR);
+      if (groupDrums.length) { const ks = new Set(); for (const d of groupDrums) for (const k of d.kits) ks.add(k); await preloadKits(off, ks); }
       const snd = new SoundEngine();
       Object.assign(snd.settings, sound.settings);
       snd.samples = sound.samples; snd.guitarClean = sound.guitarClean; snd.guitarJazz = sound.guitarJazz; snd.guitarNylon = sound.guitarNylon;
@@ -2101,36 +2273,42 @@ export function createVibe(hooks) {
       snd.comp = sum; snd.out = sum; snd.bus = null;
       const dm = groupDrums.length ? new DrumMachine(off, sum) : null;
       const dch = new Map(), lch = new Map();
-      let revIn = null;
-      const ensureRevIn = () => {
-        if (revIn) return revIn;
-        revIn = off.createGain(); revIn.gain.value = 1;
+      // One shared send per reverb type (Hall / Room / Plate / Gated), built on first use.
+      const revIns = new Map();
+      const reverbFor = (type = "hall") => {
+        const kind = typeof type === "string" && type ? type : "hall";
+        if (revIns.has(kind)) return revIns.get(kind);
+        const inp = off.createGain(); inp.gain.value = 1;
         if (typeof off.createConvolver === "function") {
-          const conv = off.createConvolver(); conv.buffer = makeImpulse(off, "hall");
+          const conv = off.createConvolver(); conv.buffer = makeImpulse(off, kind);
           const wet = off.createGain(); wet.gain.value = 0.45;
-          revIn.connect(conv).connect(wet).connect(sum);
+          inp.connect(conv).connect(wet).connect(sum);
         }
-        return revIn;
+        revIns.set(kind, inp);
+        return inp;
       };
+      // One channel per drum layer, so a closed hat chokes only its own layer's open hat, as it does live.
       for (const d of groupDrums) {
-        const k = `${d.kit}:${d.vol}`;
+        const k = `${d.layerId}:${d.kit}:${d.vol}`;
         let ch = dch.get(k); if (!ch) { ch = dm.channel(d.kit, d.vol); dch.set(k, ch); }
-        dm.trigger(ch, d.drum, Math.max(0, d.t - cStart), d.vel);
+        dm.trigger(ch, d.drum, Math.max(0, d.t - cStart), d.vel, d.opts);
       }
       for (const n of groupNotes) {
         const instId = normalizeInstrument(n.inst);
         const eff = effectiveLayerFx(instId, n.fx);
         const prof = GUITAR_PROFILES[instId];
-        const k = `${instId}:${n.vol}:${eff.pan}:${eff.drive}:${eff.chorus}:${eff.delay}:${eff.reverb}:${eff.tone}`;
+        const full = { ...readFx(n.fx), ...eff };
+        const k = `${instId}:${n.vol}:${JSON.stringify(full)}`;
         let g = lch.get(k);
         if (!g) {
           g = off.createGain(); g.gain.value = n.vol;
           const needsStrip = Boolean(prof) || eff.drive > 0.005 || eff.chorus > 0.005 || eff.delay > 0.005
-            || eff.reverb > 0.005 || Math.abs(eff.pan) > 0.005 || Math.abs(eff.tone - 0.5) > 0.01;
+            || eff.reverb > 0.005 || Math.abs(eff.pan) > 0.005 || Math.abs(eff.tone - 0.5) > 0.01 || rackIsCustom(full);
           if (needsStrip) {
             const strip = createChannelStrip(off, eff, {
               dest: sum,
-              reverbIn: eff.reverb > 0.005 ? ensureRevIn() : null,
+              reverbIn: eff.reverb > 0.005 ? reverbFor(full.reverbType) : null,
+              reverbFor,
               tapeCurve: sound.master?.tapeCurve || null,
               tubeCurve: sound.tubeCurve || null,
               rig: prof?.rig || null,
@@ -2142,7 +2320,7 @@ export function createVibe(hooks) {
           }
           lch.set(k, g);
         }
-        snd.note(n.pitch, Math.max(0, n.t - cStart), n.dur, n.vel, instId, g, { sustain: eff.sustain });
+        snd.note(n.pitch, Math.max(0, n.t - cStart), n.dur, n.vel, instId, g, { sustain: eff.sustain, synth: n.synth });
       }
       const buf = await off.startRendering();
       const offIdx = Math.round(cStart * SR);
@@ -2959,7 +3137,7 @@ export function createVibe(hooks) {
     leaveAb();
     const res = applyPatch(ir, data);
     let c = null;
-    if (res.applied.length) c = setWorking(res.ir, { commit: res.message });
+    if (res.applied.length) { c = setWorking(res.ir, { commit: res.message }); refreshFxPop(); }
     return { badges: res.badges, summary: patchSummary(res), v: c?.v, skipped: res.skipped, errors: res.errors };
   }
 
@@ -3048,6 +3226,10 @@ export function createVibe(hooks) {
       return setWorking(ir, { commit: `Edit ${name} in Piano Roll` });
     },
     toggle() { engine.toggle(); renderTransport(); },
+    // Drum Rack: open a drum layer by id or name (false when it is not a drum layer), close it, or ask which is open.
+    openDrumRack(ref) { const l = findLayer(ref); return l ? openDrumRack(l.id) : false; },
+    closeDrumRack: () => closeDrumRack(),
+    get drumRackLayer() { return rackLayerId; },
     rewind() { if (!ir.layers.length) return false; engine.seek(0); drawPlayhead(0); return true; },
     toggleLayerMute(index) { const l = ir.layers[index]; if (!l) return false; editLayer(l.id, (y) => { y.muted = !y.muted; }); return true; },
     soloLayer(index, opts) { const l = ir.layers[index]; if (!l) return false; toggleSoloLayer(l.id, opts); return true; },

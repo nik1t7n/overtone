@@ -1,0 +1,161 @@
+{
+  "version": 1,
+  "format": "mp3",
+  "codec": "MPEG-1 Layer III, 160 kbps, 44.1 kHz, mono",
+  "base": "/studio/samples/drums/",
+  "velocitySplit": 72,
+  "banks": {
+    "acoustic-rock": {
+      "label": "Studio acoustic kit (rock / pop)",
+      "source": "Virtuosity Drums by Versilian Studios and Karoryfer Samples",
+      "license": "CC0-1.0",
+      "voices": {
+        "kick": {
+          "soft": "acoustic-rock/kick_soft.mp3",
+          "hard": "acoustic-rock/kick_hard.mp3"
+        },
+        "snare": {
+          "soft": "acoustic-rock/snare_soft.mp3",
+          "hard": "acoustic-rock/snare_hard.mp3"
+        },
+        "clap": "acoustic-rock/clap.mp3",
+        "rim": "acoustic-rock/rim.mp3",
+        "ch": {
+          "soft": "acoustic-rock/ch_soft.mp3",
+          "hard": "acoustic-rock/ch_hard.mp3"
+        },
+        "oh": "acoustic-rock/oh.mp3",
+        "crash": "acoustic-rock/crash.mp3",
+        "ride": "acoustic-rock/ride.mp3",
+        "perc": "acoustic-rock/perc.mp3",
+        "tom": "acoustic-rock/tom.mp3"
+      }
+    },
+    "indie-vintage": {
+      "label": "Vintage woody kit (indie / post-punk / lo-fi)",
+      "source": "Big Rusty Drums by Karoryfer Samples",
+      "license": "CC0-1.0",
+      "voices": {
+        "kick": {
+          "soft": "indie-vintage/kick_soft.mp3",
+          "hard": "indie-vintage/kick_hard.mp3"
+        },
+        "snare": {
+          "soft": "indie-vintage/snare_soft.mp3",
+          "hard": "indie-vintage/snare_hard.mp3"
+        },
+        "clap": "acoustic-rock/clap.mp3",
+        "rim": "indie-vintage/rim.mp3",
+        "ch": {
+          "soft": "indie-vintage/ch_soft.mp3",
+          "hard": "indie-vintage/ch_hard.mp3"
+        },
+        "oh": "indie-vintage/oh.mp3",
+        "crash": "indie-vintage/crash.mp3",
+        "ride": "indie-vintage/ride.mp3",
+        "perc": "indie-vintage/perc.mp3",
+        "tom": "indie-vintage/tom.mp3"
+      }
+    },
+    "jazz-brushes": {
+      "label": "Jazz kit with brushes and sizzle ride",
+      "source": "Big Rusty Drums by Karoryfer Samples; finger snap from Body Percussion (sfzinstruments)",
+      "license": "CC0-1.0",
+      "voices": {
+        "kick": {
+          "soft": "jazz-brushes/kick_soft.mp3",
+          "hard": "jazz-brushes/kick_hard.mp3"
+        },
+        "snare": {
+          "soft": "jazz-brushes/snare_soft.mp3",
+          "hard": "jazz-brushes/snare_hard.mp3"
+        },
+        "clap": "jazz-brushes/clap.mp3",
+        "rim": "jazz-brushes/rim.mp3",
+        "ch": {
+          "soft": "jazz-brushes/ch_soft.mp3",
+          "hard": "jazz-brushes/ch_hard.mp3"
+        },
+        "oh": "jazz-brushes/oh.mp3",
+        "crash": "jazz-brushes/crash.mp3",
+        "ride": "jazz-brushes/ride.mp3",
+        "perc": "jazz-brushes/perc.mp3",
+        "tom": "jazz-brushes/tom.mp3"
+      }
+    },
+    "tr808": {
+      "label": "808-style analog drum machine",
+      "source": "Overtone analog circuit-model renders (original work)",
+      "license": "CC0-1.0",
+      "voices": {
+        "kick": "tr808/kick.mp3",
+        "snare": "tr808/snare.mp3",
+        "clap": "tr808/clap.mp3",
+        "rim": "tr808/rim.mp3",
+        "ch": "tr808/ch.mp3",
+        "oh": "tr808/oh.mp3",
+        "crash": "tr808/crash.mp3",
+        "ride": "tr808/ride.mp3",
+        "perc": "tr808/perc.mp3",
+        "tom": "tr808/tom.mp3"
+      }
+    },
+    "tr909": {
+      "label": "909-style analog drum machine",
+      "source": "Overtone analog circuit-model renders (original work); perc from LinnDrum LM-2",
+      "license": "CC0-1.0",
+      "voices": {
+        "kick": "tr909/kick.mp3",
+        "snare": "tr909/snare.mp3",
+        "clap": "tr909/clap.mp3",
+        "rim": "tr909/rim.mp3",
+        "ch": "tr909/ch.mp3",
+        "oh": "tr909/oh.mp3",
+        "crash": "tr909/crash.mp3",
+        "ride": "tr909/ride.mp3",
+        "perc": "linndrum/conga.mp3",
+        "tom": "tr909/tom.mp3"
+      }
+    },
+    "linndrum": {
+      "label": "LinnDrum LM-2",
+      "source": "LinnDrum LM-2 samples via oramics/sampled",
+      "license": "Public Domain",
+      "voices": {
+        "kick": "linndrum/kick.mp3",
+        "snare": "linndrum/snare.mp3",
+        "clap": "linndrum/clap.mp3",
+        "rim": "linndrum/rim.mp3",
+        "ch": "linndrum/ch.mp3",
+        "oh": "linndrum/oh.mp3",
+        "crash": "linndrum/crash.mp3",
+        "ride": "linndrum/ride.mp3",
+        "perc": "linndrum/perc.mp3",
+        "tom": "linndrum/tom.mp3"
+      }
+    },
+    "orchestral": {
+      "label": "Cinematic orchestral percussion",
+      "source": "VCSL (Versilian Community Sample Library)",
+      "license": "CC0-1.0",
+      "voices": {
+        "kick": {
+          "soft": "orchestral/kick_soft.mp3",
+          "hard": "orchestral/kick_hard.mp3"
+        },
+        "snare": {
+          "soft": "orchestral/snare_soft.mp3",
+          "hard": "orchestral/snare_hard.mp3"
+        },
+        "clap": "acoustic-rock/clap.mp3",
+        "rim": "orchestral/rim.mp3",
+        "ch": "orchestral/ch.mp3",
+        "oh": "orchestral/oh.mp3",
+        "crash": "orchestral/crash.mp3",
+        "ride": "orchestral/ride.mp3",
+        "perc": "orchestral/perc.mp3",
+        "tom": "orchestral/tom.mp3"
+      }
+    }
+  }
+}
