@@ -3,13 +3,16 @@ PYTHON ?= python3
 SOUNDFONT_URL ?= https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/main/GeneralUser-GS.sf2
 SOUNDFONT_DIR ?= data/soundfonts
 
-.PHONY: run sidecar soundfont test check-leaks
+.PHONY: run sidecar soundfont setup-deconstruct test check-leaks
 
 run:  ## the studio (web UI + AI Producer); works standalone with no audio models
 	$(PYTHON) server/studio_server.py
 
 sidecar:  ## the audio host in front of ACE Music (stems, Lego, Repaint, Cover)
 	$(PYTHON) server/sidecar.py
+
+setup-deconstruct:  ## Python env + weights for Deconstruct (music reverse-engineering) on the sidecar host
+	$(PYTHON) scripts/setup_deconstruct.py
 
 # GeneralUser GS 2.0 by S. Christian Collins (free, about 31 MB): the studio's General MIDI instruments,
 # served at /api/soundfont. Skipped when already present; a partial download never replaces a good file.

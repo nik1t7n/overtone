@@ -9,6 +9,10 @@
   (workers/acestep_worker.py); /api/vibe/jobs/<id> for status, /api/vibe/audio/<id> for the result (Opus,
   ?format=flac). Jobs take JSON (session_id, job_id or audio_b64), multipart/form-data with an audio file, or a raw
   audio body with the fields in the query string.
+- /api/vibe/deconstruct: Music reverse-engineering of an uploaded track (workers/deconstruct_worker.py): stems,
+  beats and sections, chords, editable MIDI layers and a listening analysis, with live progress.json, cancel at
+  /api/vibe/jobs/<id>/cancel and the results at /api/vibe/deconstruct/<id>/{xray,dna,stems/<name>}. Every stage
+  runs the engine it is configured for; a fallback happens only when allowed and is always reported.
 - /api/vibe/capabilities: which features this host really has, detected from the configured workers.
 Heavy jobs run one at a time: the GPU is usually shared with other work.
 
@@ -24,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -41,6 +46,7 @@ REPO_ROOT = Path(envfile.REPO_ROOT)
 WORKERS_DIR = REPO_ROOT / "workers"
 STEMS_WORKER = WORKERS_DIR / "stems_worker.py"
 ACESTEP_WORKER = WORKERS_DIR / "acestep_worker.py"
+DECONSTRUCT_WORKER = WORKERS_DIR / "deconstruct_worker.py"
 STEM_NAMES = ("vocals", "drums", "bass", "guitar", "piano", "other")
 LEGO_ROLES = ["vocals", "backing_vocals", "drums", "bass", "guitar", "keyboard", "piano", "keys", "synth", "strings",
               "brass", "woodwinds", "percussion", "fx"]
@@ -48,8 +54,29 @@ SID_RE = re.compile(r"^[0-9a-f]{32}$")
 JOB_RE = re.compile(r"^[0-9a-f]{32}$")
 JOB_TIMEOUT = 900
 WAIT_SEC = 240  # a POST answers with the result when the job ends within this; otherwise 202 + status_url
-JOB_TASKS = ("lego", "repaint", "cover")
+JOB_TASKS = ("lego", "repaint", "cover")  # ACE-Step jobs; deconstruct has its own route and runner
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+DECONSTRUCT_MAX_UPLOAD_BYTES = 80 * 1024 * 1024  # a full lossless WAV track
+DECONSTRUCT_TIMEOUT = 900
+DECONSTRUCT_STAGE_CHOICES = {
+    "stems": ("bs-roformer", "demucs", "off"),
+    "structure": ("allin1", "librosa", "off"),
+    "chords": ("chroma", "off"),
+    "midi": ("yourmt3", "off"),
+    "listener": ("music-flamingo", "off"),
+}
+DECONSTRUCT_STAGE_DEFAULTS = {"stems": "bs-roformer", "structure": "allin1", "chords": "chroma", "midi": "yourmt3",
+                              "listener": "music-flamingo"}
+DECONSTRUCT_STAGE_LABELS = (("decode", "Decode audio"), ("stems", "Separate 6 stems"),
+                            ("structure", "BPM, beats & sections"), ("chords", "Key, chords & energy"),
+                            ("midi", "Editable MIDI layers"), ("listener", "Musical X-Ray"))
+CANCEL_GRACE_SEC = 3
+
+
+def _bool(v):
+    if isinstance(v, str):
+        return v.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(v)
 
 
 class Config:
@@ -73,13 +100,21 @@ class Config:
         self.sheetsage_python = env.get("OVERTONE_SHEETSAGE_PYTHON")
         self.sheetsage_dir = env.get("OVERTONE_SHEETSAGE_DIR")
         self.ffmpeg = env.get("OVERTONE_FFMPEG") or shutil.which("ffmpeg")
+        self.deconstruct_python = env.get("OVERTONE_DECONSTRUCT_PYTHON") or ""
+        self.deconstruct_models_dir = Path(env.get("OVERTONE_DECONSTRUCT_MODELS_DIR")
+                                           or data / "deconstruct-models").expanduser()
+        self.deconstruct_yourmt3_dir = env.get("OVERTONE_DECONSTRUCT_YOURMT3_DIR") or ""
+        self.deconstruct_stages = {k: (env.get(f"OVERTONE_DECONSTRUCT_{k.upper()}") or v).strip().lower()
+                                   for k, v in DECONSTRUCT_STAGE_DEFAULTS.items()}
+        self.deconstruct_allow_fallback = "1" if _bool(env.get("OVERTONE_DECONSTRUCT_ALLOW_FALLBACK") or "0") else "0"
+        self.deconstruct_device = (env.get("OVERTONE_DECONSTRUCT_DEVICE") or "auto").strip().lower()
 
 
 CFG = Config()
 _heavy = threading.Lock()  # one heavy model process at a time
 _sid_locks = {}
 _sid_guard = threading.Lock()
-_jobs = {}  # id -> {"status", "event", "started", "ended"}
+_jobs = {}  # id -> {"task", "status", "event", "started", "ended", "proc", "cancelled"}
 _jobs_guard = threading.Lock()
 
 
@@ -143,6 +178,11 @@ def acestep_ready():
         and (CFG.acestep_repo / "acestep").is_dir()
 
 
+def deconstruct_ready():
+    return DECONSTRUCT_WORKER.is_file() and bool(CFG.deconstruct_python) \
+        and _python_has(CFG.deconstruct_python, ("torch", "soundfile", "librosa", "scipy"))
+
+
 def sheetsage_local():
     return bool(CFG.sheetsage_python and CFG.sheetsage_dir and os.path.isfile(CFG.sheetsage_python)
                 and os.path.isdir(CFG.sheetsage_dir))
@@ -163,6 +203,8 @@ def capabilities():
         "lego_roles": LEGO_ROLES,
         "sheetsage2": bool(status == 200 and isinstance(cover, dict) and cover.get("ready")),
         "sheetsage_local": sheetsage_local(),
+        "deconstruct": deconstruct_ready(),
+        "deconstruct_stages": dict(CFG.deconstruct_stages),
         "model": {"stems": "htdemucs_6s" if stems else None, "lego": CFG.acestep_model if vibe else None,
                   "repaint": CFG.acestep_model if vibe else None, "cover": CFG.acestep_model if vibe else None},
     }
@@ -238,12 +280,6 @@ _TEXT = ("prompt", "caption", "lyrics", "stem_role", "key")
 _BOOL = ("match_loudness", "instrumental")
 
 
-def _bool(v):
-    if isinstance(v, str):
-        return v.strip().lower() not in ("", "0", "false", "no", "off")
-    return bool(v)
-
-
 def sniff_audio(raw):
     """True for the containers the worker reads (WAV, AIFF, FLAC, OGG, MP3), by their magic bytes."""
     head = raw[:12]
@@ -308,6 +344,61 @@ def validate_job(task, body):
     return None, req
 
 
+def _read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json_atomic(path, obj):
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj))
+    os.replace(tmp, path)
+
+
+def _deconstruct_view(jid, d, live, view):
+    """Status of a deconstruct job from its files: xray.json (ready), error.json (error) or progress.json."""
+    progress = _read_json(d / "progress.json")
+    xray = _read_json(d / "xray.json") if (d / "xray.json").is_file() else None
+    if live and live.get("ended"):
+        view["elapsed_sec"] = round(live["ended"] - live["started"], 2)
+    elif live:
+        view["elapsed_sec"] = round(time.time() - live["started"], 2)
+    if isinstance(xray, dict):
+        base = f"/api/vibe/deconstruct/{jid}"
+        stems = []
+        for st in xray.get("stems") or []:
+            name = st.get("name") if isinstance(st, dict) else None
+            if name in STEM_NAMES and (d / "stems" / f"{name}.ogg").is_file():
+                stems.append({"name": name, "url": f"{base}/stems/{name}", "flac_url": f"{base}/stems/{name}?format=flac",
+                              "peak_db": st.get("peak_db"), "rms_db": st.get("rms_db"),
+                              "active_ratio": st.get("active_ratio")})
+        timing = xray.get("timing_sec") or {}
+        if "elapsed_sec" not in view and isinstance(timing, dict) and timing.get("total") is not None:
+            view["elapsed_sec"] = timing["total"]
+        view.update(
+            status="ready", xray_url=f"{base}/xray", dna_url=f"{base}/dna", stems=stems,
+            summary={
+                "title": xray.get("title"), "bpm": xray.get("bpm"), "key": xray.get("key"),
+                "duration_sec": xray.get("duration_sec"), "sections_count": len(xray.get("sections") or []),
+                "stems_count": len(stems), "midi_layers_count": len(xray.get("midi_layers") or []),
+                "models_used": xray.get("models_used") or {}, "fallbacks": xray.get("fallbacks") or [],
+                "warnings": xray.get("warnings") or [], "timing_sec": timing,
+            },
+        )
+        return view
+    err = _read_json(d / "error.json") if (d / "error.json").is_file() else None
+    if err is not None:
+        err = err if isinstance(err, dict) else {"error": str(err)}
+        view.update(status="error", error=err.get("error") or "deconstruct failed", stage=err.get("stage"),
+                    cancelled=bool(err.get("cancelled")), progress=progress)
+        return view
+    view.update(status=(live or {}).get("status", "lost"), cancel_url=f"/api/vibe/jobs/{jid}/cancel",
+                progress=progress)
+    return view
+
+
 def _job_view(jid):
     d = CFG.jobs / jid
     with _jobs_guard:
@@ -318,6 +409,8 @@ def _job_view(jid):
         view["task"] = req.get("task")
     except (OSError, ValueError):
         return None
+    if view["task"] == "deconstruct":
+        return _deconstruct_view(jid, d, live, view)
     if (d / "meta.json").is_file() and (d / "audio.ogg").is_file():
         meta = json.loads((d / "meta.json").read_text())
         view.update(
@@ -331,39 +424,126 @@ def _job_view(jid):
             view["elapsed_sec"] = round(live["ended"] - live["started"], 2)
         return view
     if (d / "error.json").is_file():
-        err = json.loads((d / "error.json").read_text())
+        err = _read_json(d / "error.json") or {}
         view.update(status="error", error=err.get("error"))
+        if err.get("cancelled"):
+            view["cancelled"] = True
         return view
     view["status"] = (live or {}).get("status", "lost")  # "lost": the server restarted while it ran
     if live:
         view["elapsed_sec"] = round(time.time() - live["started"], 2)
+        view["cancel_url"] = f"/api/vibe/jobs/{jid}/cancel"
     return view
 
 
-def _run_job(jid):
+def _stop_proc(proc):
+    """SIGTERM the worker's process group (the worker and anything it started), SIGKILL after CANCEL_GRACE_SEC."""
+    if proc.poll() is not None:
+        return
+    for sig, wait in ((signal.SIGTERM, CANCEL_GRACE_SEC), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.send_signal(sig)
+            except ProcessLookupError:
+                return
+        try:
+            proc.wait(timeout=wait)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def _cancel_error(d):
+    stage = (_read_json(d / "progress.json") or {}).get("stage")
+    return {"error": "cancelled by user", "stage": stage, "cancelled": True}
+
+
+def _run_worker_job(jid, argv, env, timeout):
+    """Run one job's worker in its own process group, waiting for the heavy lock first. The live job keeps the
+    process so cancel_job() can stop it; every way out leaves a final state (the worker's result or error.json)."""
     d = CFG.jobs / jid
     with _jobs_guard:
         job = _jobs[jid]
-    env = {**os.environ, "OVERTONE_ACESTEP_ROOT": str(CFG.acestep_root)}
+    is_deconstruct = job.get("task") == "deconstruct"
     try:
         with _heavy:
-            job["status"] = "running"
-            with open(d / "worker.log", "w") as logf:
-                proc = subprocess.run([CFG.acestep_python, str(ACESTEP_WORKER), str(d)], env=env,
-                                      stdout=subprocess.DEVNULL, stderr=logf, timeout=JOB_TIMEOUT)
-        if proc.returncode != 0 and not (d / "error.json").is_file():
-            (d / "error.json").write_text(json.dumps({"error": f"worker exited with code {proc.returncode}"}))
-    except subprocess.TimeoutExpired:
-        (d / "error.json").write_text(json.dumps({"error": f"job took longer than {JOB_TIMEOUT} s"}))
+            with _jobs_guard:
+                if job.get("cancelled"):
+                    return  # cancelled while queued: cancel_job() already wrote error.json
+                job["status"] = "running"
+                logf = open(d / "worker.log", "w")
+                try:
+                    proc = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=logf,
+                                            start_new_session=True)
+                except BaseException:
+                    logf.close()
+                    raise
+                job["proc"] = proc
+            try:
+                rc = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _stop_proc(proc)
+                stage = (_read_json(d / "progress.json") or {}).get("stage")
+                _write_json_atomic(d / "error.json", {"error": f"job took longer than {timeout} s", "stage": stage,
+                                                      "cancelled": False})
+                return
+            finally:
+                logf.close()
+        if job.get("cancelled"):
+            _write_json_atomic(d / "error.json", _cancel_error(d))
+            return
+        done_file = d / ("xray.json" if is_deconstruct else "meta.json")
+        if (rc != 0 or not done_file.is_file()) and not (d / "error.json").is_file():
+            stage = (_read_json(d / "progress.json") or {}).get("stage")
+            try:
+                tail = (d / "worker.log").read_text(errors="replace")[-600:].strip()
+            except OSError:
+                tail = ""
+            msg = f"worker exited with code {rc}" if rc != 0 else "worker finished without a result"
+            out = {"error": msg, "stage": stage, "cancelled": False}
+            if tail:
+                out["detail"] = tail
+            _write_json_atomic(d / "error.json", out)
     except Exception as e:  # never leave a job without a final state
-        (d / "error.json").write_text(json.dumps({"error": f"{type(e).__name__}: {e}"}))
+        _write_json_atomic(d / "error.json", {"error": f"{type(e).__name__}: {e}", "cancelled": False})
     finally:
         job["ended"] = time.time()
         job["status"] = "done"
+        job["proc"] = None
         job["event"].set()
 
 
-def _stage_source(d, body):
+def _run_job(jid):
+    env = {**os.environ, "OVERTONE_ACESTEP_ROOT": str(CFG.acestep_root)}
+    _run_worker_job(jid, [CFG.acestep_python, str(ACESTEP_WORKER), str(CFG.jobs / jid)], env, JOB_TIMEOUT)
+
+
+def cancel_job(jid):
+    """(http_status, body). Stops a queued or running job of this sidecar; a settled job answers 409."""
+    d = CFG.jobs / jid
+    if not JOB_RE.match(jid) or not (d / "request.json").is_file():
+        return 404, {"error": "unknown job", "id": jid}
+    with _jobs_guard:
+        job = _jobs.get(jid)
+        settled = job is None or job["status"] == "done" or job.get("cancelled") \
+            or (d / "xray.json").is_file() or (d / "error.json").is_file()
+        if settled:
+            view = _job_view(jid) if job is None else None
+        else:
+            job["cancelled"] = True
+            proc = job.get("proc")
+    if settled:
+        return 409, {"error": "the job has already finished", "id": jid,
+                     "status": (view or {}).get("status") or (job or {}).get("status")}
+    if proc is not None:
+        _stop_proc(proc)
+    _write_json_atomic(d / "error.json", _cancel_error(d))
+    return 200, {"id": jid, "status": "cancelled"}
+
+
+def _stage_source(d, body, m4a=False):
     """Write the source audio into the job dir. Returns (error, http status) or (src_file name, None)."""
     if body.get("session_id"):
         sid = body["session_id"]
@@ -387,10 +567,29 @@ def _stage_source(d, body):
             raw = base64.b64decode(str(body["audio_b64"]).split(",", 1)[-1], validate=False)
         except ValueError:
             return "audio_b64 is not base64", 400
-    if not sniff_audio(raw):
-        return "the audio is not WAV, AIFF, FLAC, MP3 or OGG", 400
+    if not (sniff_audio(raw) or (m4a and raw[4:8] == b"ftyp")):
+        return f"the audio is not WAV, AIFF, FLAC, MP3{', M4A' if m4a else ''} or OGG", 400
     (d / "src.audio").write_bytes(raw)
     return "src.audio", None
+
+
+def _new_job(task):
+    return {"task": task, "status": "queued", "event": threading.Event(), "started": time.time(), "ended": None,
+            "proc": None, "cancelled": False}
+
+
+def _wait_and_view(jid, job, body, default_wait):
+    try:
+        wait = float(body.get("wait_sec", default_wait))
+    except (TypeError, ValueError):
+        wait = default_wait
+    job["event"].wait(max(0.0, min(wait, WAIT_SEC)))
+    view = _job_view(jid)
+    if view["status"] == "ready":
+        return 200, view
+    if view["status"] == "error":
+        return 500, view
+    return 202, view
 
 
 def start_vibe_job(task, body):
@@ -412,21 +611,104 @@ def start_vibe_job(task, body):
         return status, out
     req.update(src_file=src_file, model=CFG.acestep_model)
     (d / "request.json").write_text(json.dumps(req))
-    job = {"status": "queued", "event": threading.Event(), "started": time.time(), "ended": None}
+    job = _new_job(task)
     with _jobs_guard:
         _jobs[jid] = job
     threading.Thread(target=_run_job, args=(jid,), daemon=True).start()
-    try:
-        wait = float(body.get("wait_sec", WAIT_SEC))
-    except (TypeError, ValueError):
-        wait = WAIT_SEC
-    job["event"].wait(max(0.0, min(wait, WAIT_SEC)))
-    view = _job_view(jid)
-    if view["status"] == "ready":
-        return 200, view
-    if view["status"] == "error":
-        return 500, view
-    return 202, view
+    return _wait_and_view(jid, job, body, WAIT_SEC)
+
+
+# ---------------------------------------------------------------- deconstruct (music reverse-engineering)
+def validate_deconstruct(body):
+    """(error or None, http status, request dict for the worker). Stage overrides come as top-level fields or a
+    `stages` object; a stage not given uses this host's OVERTONE_DECONSTRUCT_<STAGE> default."""
+    if not isinstance(body, dict):
+        return "send a JSON object", 400, None
+    sources = [k for k in ("session_id", "job_id", "audio_b64", "audio_bytes") if body.get(k)]
+    if not sources:
+        return "upload an audio file (audio or file field), audio_b64, session_id or job_id", 400, None
+    if len(sources) > 1:
+        return f"give one audio source, not {', '.join(sources)}", 400, None
+    if body.get("session_id") and not SID_RE.match(str(body["session_id"])):
+        return "bad session_id", 400, None
+    if body.get("job_id") and not JOB_RE.match(str(body["job_id"])):
+        return "bad job_id", 400, None
+    given = body.get("stages") if isinstance(body.get("stages"), dict) else {}
+    if body.get("stages") not in (None, "") and not isinstance(body.get("stages"), dict):
+        return "stages must be an object", 400, None
+    stages = {}
+    for stage, choices in DECONSTRUCT_STAGE_CHOICES.items():
+        override = body.get(stage) if body.get(stage) not in (None, "") else given.get(stage)
+        if override not in (None, ""):
+            value = str(override).strip().lower()
+            if value not in choices:
+                return f"{stage} must be one of {', '.join(choices)} (got {override!r})", 400, None
+        else:
+            value = CFG.deconstruct_stages.get(stage, DECONSTRUCT_STAGE_DEFAULTS[stage])
+            if value not in choices:
+                return (f"OVERTONE_DECONSTRUCT_{stage.upper()}={value!r} on this host is not one of "
+                        f"{', '.join(choices)}"), 503, None
+        stages[stage] = value
+    req = {"task": "deconstruct", "stages": stages}
+    if body.get("title") not in (None, ""):
+        req["title"] = str(body["title"]).strip()[:200]
+    if body.get("filename") not in (None, ""):
+        req["filename"] = os.path.basename(str(body["filename"]).replace("\\", "/")).strip()[:200]
+    req["source"] = {"session_id": body.get("session_id"), "job_id": body.get("job_id")}
+    return None, None, req
+
+
+def _initial_progress(stages):
+    rows = [{"id": sid, "label": label, "backend": "ffmpeg" if sid == "decode" else stages[sid],
+             "status": "skipped" if sid != "decode" and stages[sid] == "off" else "pending"}
+            for sid, label in DECONSTRUCT_STAGE_LABELS]
+    return {"status": "queued", "stage": "queued", "stage_index": 0, "stages_total": len(rows), "pct": 0,
+            "message": "Waiting for the audio engine", "stages": rows, "fallbacks": []}
+
+
+def _deconstruct_env(stages):
+    env = {**os.environ,
+           "OVERTONE_DECONSTRUCT_MODELS_DIR": str(CFG.deconstruct_models_dir),
+           "OVERTONE_DECONSTRUCT_ALLOW_FALLBACK": CFG.deconstruct_allow_fallback,
+           "OVERTONE_DECONSTRUCT_DEVICE": CFG.deconstruct_device,
+           "PYTHONUNBUFFERED": "1"}
+    if CFG.deconstruct_yourmt3_dir:
+        env["OVERTONE_DECONSTRUCT_YOURMT3_DIR"] = CFG.deconstruct_yourmt3_dir
+    for stage, value in stages.items():
+        env[f"OVERTONE_DECONSTRUCT_{stage.upper()}"] = value
+    return env
+
+
+def _run_deconstruct_job(jid):
+    req = _read_json(CFG.jobs / jid / "request.json") or {}
+    stages = req.get("stages") or dict(CFG.deconstruct_stages)
+    _run_worker_job(jid, [CFG.deconstruct_python, str(DECONSTRUCT_WORKER), str(CFG.jobs / jid)],
+                    _deconstruct_env(stages), DECONSTRUCT_TIMEOUT)
+
+
+def start_deconstruct_job(body):
+    """Validate, stage the track, queue the job; return (http_status, body). Answers at once (202) by default."""
+    err, status, req = validate_deconstruct(body)
+    if err:
+        return status, {"error": err}
+    if not deconstruct_ready():
+        return 503, {"error": "Deconstruct is not installed on this host: run make setup-deconstruct or set "
+                              "OVERTONE_DECONSTRUCT_PYTHON to a Python with torch, soundfile, librosa and scipy"}
+    jid = os.urandom(16).hex()
+    d = CFG.jobs / jid
+    d.mkdir(parents=True)
+    src_file, status = _stage_source(d, body, m4a=True)
+    if status:
+        shutil.rmtree(d, ignore_errors=True)
+        return status, {"error": src_file}
+    req["src_file"] = src_file
+    _write_json_atomic(d / "progress.json", _initial_progress(req["stages"]))
+    (d / "request.json").write_text(json.dumps(req))
+    job = _new_job("deconstruct")
+    with _jobs_guard:
+        _jobs[jid] = job
+    threading.Thread(target=_run_deconstruct_job, args=(jid,), daemon=True).start()
+    return _wait_and_view(jid, job, body, 0)
 
 
 def parse_job_body(content_type, raw, query=""):
@@ -446,6 +728,8 @@ def parse_job_body(content_type, raw, query=""):
             data = part.get_payload(decode=True) or b""
             if part.get_filename() is not None or name in ("audio", "file"):
                 body["audio_bytes"] = data
+                if part.get_filename() and not body.get("filename"):
+                    body["filename"] = part.get_filename()
             else:
                 body[name] = data.decode(part.get_content_charset() or "utf-8", "replace")
         return body
@@ -532,6 +816,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             f.seek(start)
             self.wfile.write(f.read(end - start + 1))
 
+    def _deconstruct_asset(self, jid, rest, query):
+        """xray.json, dna.md and stems of a finished deconstruct job, immutable once written."""
+        d = CFG.jobs / jid
+        if not JOB_RE.match(jid) or not (d / "request.json").is_file():
+            self._send_json(404, {"error": "unknown job", "id": jid})
+            return
+        immutable = "public, max-age=31536000, immutable"
+        if not (d / "xray.json").is_file():
+            self._send_json(409, _job_view(jid) or {"error": "not ready", "id": jid})
+            return
+        if rest == ["xray"]:
+            self._send_file(d / "xray.json", "application/json", immutable)
+        elif rest == ["dna"] and (d / "dna.md").is_file():
+            self._send_file(d / "dna.md", "text/markdown; charset=utf-8", immutable)
+        elif len(rest) == 2 and rest[0] == "stems":
+            name = urllib.parse.unquote(rest[1])
+            flac = "format=flac" in query or name.endswith(".flac")
+            name = name.removesuffix(".flac").removesuffix(".ogg")
+            f = d / "stems" / f"{name}.{'flac' if flac else 'ogg'}"
+            if name not in STEM_NAMES or not f.is_file():
+                self._send_json(404, {"error": "no such stem", "id": jid, "stem": name})
+                return
+            self._send_file(f, "audio/flac" if flac else "audio/ogg", immutable)
+        else:
+            self._send_json(404, {"error": "not found", "id": jid})
+
     def _local(self):
         """Handle Overtone routes; return False when the request belongs to ACE Music."""
         path, _, query = self.path.partition("?")
@@ -551,6 +861,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return True
             status, out = start_vibe_job(parts[2], body)
             self._send_json(status, out)
+            return True
+        if path == "/api/vibe/deconstruct" and self.command == "POST":
+            if int(self.headers.get("Content-Length") or 0) > DECONSTRUCT_MAX_UPLOAD_BYTES:
+                self.close_connection = True
+                self._send_json(413, {"error": f"upload is larger than {DECONSTRUCT_MAX_UPLOAD_BYTES // 2**20} MB"})
+                return True
+            try:
+                body = parse_job_body(self.headers.get("Content-Type"), self._read_body(), query)
+            except ValueError as e:
+                self._send_json(400, {"error": f"bad request body: {e}"})
+                return True
+            status, out = start_deconstruct_job(body)
+            self._send_json(status, out)
+            return True
+        if len(parts) == 5 and parts[:3] == ["api", "vibe", "jobs"] and parts[4] == "cancel" \
+                and self.command == "POST":
+            self._read_body()
+            status, out = cancel_job(parts[3])
+            self._send_json(status, out)
+            return True
+        if len(parts) in (5, 6) and parts[:3] == ["api", "vibe", "deconstruct"] and self.command in ("GET", "HEAD"):
+            self._deconstruct_asset(parts[3], parts[4:], query)
             return True
         if len(parts) == 4 and parts[:3] in (["api", "vibe", "jobs"], ["api", "vibe", "audio"]) \
                 and self.command in ("GET", "HEAD"):
@@ -693,7 +1025,7 @@ def main():
     srv = SidecarServer((CFG.host, CFG.port), Handler)
     print(f"Overtone sidecar on http://{CFG.host}:{CFG.port} -> ACE Music {_upstream_netloc()}  "
           f"stems: {'yes' if stems_ready() else 'no'}  ace-step (lego/repaint/cover): "
-          f"{'yes' if acestep_ready() else 'no'}", flush=True)
+          f"{'yes' if acestep_ready() else 'no'}  deconstruct: {'yes' if deconstruct_ready() else 'no'}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -118,9 +118,17 @@ function cleanSections(list) {
     let id = slug(s.id) || slug(s.name) || `s${i + 1}`;
     while (seen.has(id)) id += "-2";
     seen.add(id);
-    out.push({ id, name: str(s.name, id).slice(0, 24) || id, bars: clamp(Math.round(num(s.bars, 4)), 1, 256), energy: clamp(Math.round(num(s.energy, DEFAULT_ENERGY)), 0, 100) });
+    const chords = cleanChords(s.chords);
+    out.push({ id, name: str(s.name, id).slice(0, 24) || id, bars: clamp(Math.round(num(s.bars, 4)), 1, 256), energy: clamp(Math.round(num(s.energy, DEFAULT_ENERGY)), 0, 100), ...(chords ? { chords } : {}) });
   }
   return out.length ? out : [{ id: "loop", name: "Loop", bars: 8, energy: DEFAULT_ENERGY }];
+}
+
+// A section's chord map (Deconstruct reads it off the source track): short symbols, in order, optional.
+function cleanChords(list) {
+  if (!Array.isArray(list)) return null;
+  const out = list.map((c) => str(c).trim().slice(0, 12)).filter(Boolean).slice(0, 32);
+  return out.length ? out : null;
 }
 
 // A layer's groove: swing 0..1 (the same value as layer.swing, which playback applies), strum and humanize in ms.
@@ -141,6 +149,7 @@ export function normalize(raw) {
     while (ids.has(c.id)) c.id += "-2";
     ids.add(c.id); layers.push(c);
   }
+  const xray = cleanXray(ir.xray);
   return {
     id: str(ir.id) || `song-${Date.now().toString(36)}`,
     title: str(ir.title, "Untitled Vibe").slice(0, 80) || "Untitled Vibe",
@@ -154,7 +163,94 @@ export function normalize(raw) {
     stemSet: cleanStemSet(ir.stemSet),
     mixSource: ["draft", "stem"].includes(ir.mixSource) ? ir.mixSource : "all",
     bus: normalizeBus(ir.bus),
+    ...(xray ? { xray } : {}),
   };
+}
+
+// ---------------------------------------------------------------- Deconstruct X-Ray
+// What Deconstruct learned about a source track, kept compact for localStorage: no raw beat or per-bar chord lists,
+// only per-section chords, a 64-point energy curve per stem, the listener's analysis and the DNA markdown.
+const XRAY_TEXT = ["backend", "summary", "why_it_hits", "instrumentation", "arrangement_arc", "production_secrets", "genre"];
+const pick = (o, ...keys) => { for (const k of keys) if (o?.[k] != null) return o[k]; return undefined; };
+const curve = (list, max = 256) => (Array.isArray(list) ? list.slice(0, max).map((v) => +clamp(num(v, 0), 0, 1).toFixed(3)) : []);
+const strMap = (o, max = 12) => Object.fromEntries(Object.entries(o && typeof o === "object" ? o : {}).filter(([k, v]) => k && v != null && typeof v !== "object").slice(0, max).map(([k, v]) => [str(k).slice(0, 24), str(v).slice(0, 48)]));
+
+export function cleanXray(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const ec = pick(raw, "energyCurve", "energy_curve");
+  const energyCurve = ec && typeof ec === "object" && Array.isArray(ec.total) ? {
+    points: clamp(Math.round(num(ec.points, ec.total.length)), 0, 256),
+    total: curve(ec.total),
+    stems: Object.fromEntries(Object.entries(ec.stems && typeof ec.stems === "object" ? ec.stems : {}).slice(0, 8).map(([k, v]) => [str(k).slice(0, 24), curve(v)])),
+  } : null;
+  const a = raw.analysis && typeof raw.analysis === "object" ? raw.analysis : null;
+  const analysis = a ? {
+    ...Object.fromEntries(XRAY_TEXT.map((k) => [k, str(a[k]).slice(0, k === "backend" || k === "genre" ? 60 : 2400)])),
+    mood_tags: (Array.isArray(a.mood_tags) ? a.mood_tags : []).map((t) => str(t).trim().slice(0, 32)).filter(Boolean).slice(0, 12),
+  } : null;
+  const sections = pick(raw, "sectionsSummary", "sections");
+  const fallbacks = (Array.isArray(raw.fallbacks) ? raw.fallbacks : []).filter((f) => f && typeof f === "object").slice(0, 12)
+    .map((f) => ({ stage: str(f.stage).slice(0, 24), from: str(f.from).slice(0, 48), to: str(f.to).slice(0, 48), reason: str(f.reason).slice(0, 300) }));
+  return {
+    jobId: str(pick(raw, "jobId", "job_id")).slice(0, 64),
+    sourceTitle: str(pick(raw, "sourceTitle", "title")).slice(0, 120),
+    sourceFilename: str(pick(raw, "sourceFilename", "source_filename")).slice(0, 160),
+    durationSec: clamp(num(pick(raw, "durationSec", "duration_sec"), 0), 0, 3600),
+    beatOffsetSec: clamp(num(pick(raw, "beatOffsetSec", "beat_offset_sec"), 0), 0, 60),
+    modelsUsed: strMap(pick(raw, "modelsUsed", "models_used")),
+    fallbacks,
+    warnings: (Array.isArray(raw.warnings) ? raw.warnings : []).map((w) => str(w).slice(0, 240)).filter(Boolean).slice(0, 12),
+    sectionsSummary: (Array.isArray(sections) ? sections : []).filter((s) => s && typeof s === "object").slice(0, 64).map((s, i) => {
+      const chords = cleanChords(s.chords);
+      return { id: slug(s.id) || slug(s.name) || `s${i + 1}`, name: str(s.name, s.label || `Part ${i + 1}`).slice(0, 24), bars: clamp(Math.round(num(s.bars, 0)), 0, 256), energy: clamp(Math.round(num(s.energy, DEFAULT_ENERGY)), 0, 100), chords: chords || [] };
+    }),
+    energyCurve,
+    analysis,
+    dnaMarkdown: str(pick(raw, "dnaMarkdown", "dna_markdown")).slice(0, 16000),
+    dnaSavedId: str(pick(raw, "dnaSavedId", "dna_saved_id")).slice(0, 64) || null,
+  };
+}
+
+const STEM_ORDER = ["vocals", "drums", "bass", "guitar", "piano", "other"];
+const titleWord = (s) => str(s).replace(/[-_]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+
+// A fresh Song IR from a finished Deconstruct job: the 6 separated stems as audio lanes that play the real track,
+// then the transcribed MIDI as editable draft layers, muted so nothing doubles the stems until someone unmutes one.
+// MIDI arrives in beats at xray.bpm from audio time 0; when the IR's BPM is rounded, notes are rescaled so every
+// note still lands on the same second of the audio.
+export function buildDeconstructedSong(xray, stemEntries = null, { jobId = "" } = {}) {
+  const x = xray && typeof xray === "object" ? xray : {};
+  const rawBpm = num(x.bpm, 120);
+  const bpm = clamp(Math.round(rawBpm * 10) / 10, 40, 220);
+  const scale = rawBpm > 0 ? bpm / rawBpm : 1;
+  const id = str(jobId || x.job_id || x.jobId).slice(0, 64);
+  const duration = clamp(num(x.duration_sec, 0), 0, 3600);
+  const entries = Array.isArray(stemEntries) && stemEntries.length ? stemEntries
+    : (Array.isArray(x.stems) ? x.stems : []).map((s) => ({ ...s, url: id ? `/api/vibe/deconstruct/${encodeURIComponent(id)}/stems/${encodeURIComponent(s.name)}` : "", flac_url: id ? `/api/vibe/deconstruct/${encodeURIComponent(id)}/stems/${encodeURIComponent(s.name)}?format=flac` : "" }));
+  const rank = (n) => { const i = STEM_ORDER.indexOf(str(n).toLowerCase()); return i < 0 ? STEM_ORDER.length : i; };
+  const stems = entries.filter((e) => e && e.name && e.url).sort((a, b) => rank(a.name) - rank(b.name)).map((e) => ({
+    id: `stem-${slug(e.name)}`, name: titleWord(e.name), sourceMode: "stem", kind: "stem",
+    stemUrl: str(e.url), flacUrl: str(e.flac_url ?? e.flacUrl), stemName: str(e.name), jobId: id, duration,
+    peakDb: num(e.peak_db ?? e.peakDb, null), rmsDb: num(e.rms_db ?? e.rmsDb, null), volume: 0.85,
+    muted: num(e.active_ratio ?? e.activeRatio, 1) < 0.02,
+  }));
+  const midi = (Array.isArray(x.midi_layers) ? x.midi_layers : []).filter((m) => m && typeof m === "object").map((m) => ({
+    id: m.id, name: m.name, role: m.role, instrument: m.instrument, drumKit: m.drumKit, sourceMode: "draft", muted: true,
+    notes: (Array.isArray(m.notes) ? m.notes : []).map((n) => ({ ...n, start: num(n?.start, 0) * scale, dur: num(n?.dur, 0) * scale })),
+    drumHits: (Array.isArray(m.drumHits) ? m.drumHits : []).map((h) => ({ ...h, step: Math.round(num(h?.step, 0) * scale) })),
+  }));
+  const sections = (Array.isArray(x.sections) ? x.sections : []).map((s) => ({ id: s.id, name: s.name, bars: s.bars, energy: s.energy, chords: s.chords }));
+  return normalize({
+    id: `song-${Date.now().toString(36)}`,
+    title: str(x.title).trim() || "Deconstructed Track",
+    bpm, key: str(x.key).trim() || "A minor", meter: str(x.meter).trim() || "4/4",
+    sections, layers: [...stems, ...midi], mixSource: "all",
+    xray: {
+      jobId: id, sourceTitle: x.title, sourceFilename: x.source_filename, durationSec: duration, beatOffsetSec: x.beat_offset_sec,
+      modelsUsed: x.models_used, fallbacks: x.fallbacks, warnings: x.warnings, sectionsSummary: x.sections,
+      energyCurve: x.energy_curve, analysis: x.analysis, dnaMarkdown: x.dna_markdown, dnaSavedId: null,
+    },
+  });
 }
 
 // The last Demucs split of this project's studio track: every stem, loaded or not.
@@ -621,7 +717,7 @@ export function applyPatch(input, patch) {
         }
         case "edit_sections": {
           const spans = sectionSpans(ir);
-          const plan = spans.map((s) => ({ section: { id: s.id, name: s.name, bars: s.bars, energy: s.energy }, src: s }));
+          const plan = spans.map((s) => ({ section: { id: s.id, name: s.name, bars: s.bars, energy: s.energy, ...(s.chords ? { chords: s.chords } : {}) }, src: s }));
           const action = str(op.action).toLowerCase();
           const sec = action === "insert" ? null : findSection(ir, op.sectionId);
           if (action !== "insert" && !sec) throw new Error("no such section");

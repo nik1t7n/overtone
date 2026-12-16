@@ -17,6 +17,7 @@ import {
 import { KEY_NAMES } from "./presets.js";
 import { STARTERS, buildStarter } from "./starters.js";
 import { encodeHarmonicOrbVideo, VIDEO_RATIOS } from "./video.js";
+import { createDeconstructController } from "./deconstruct_ui.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -243,6 +244,7 @@ export function createVibe(hooks) {
   let ab = null;
   let energyLive = null;  // { id, energy } while an Energy Curve handle is dragged
   let busLive = null;     // the master bus while a DSP slider is dragged
+  let dec = null;         // Deconstruct controller (drop a track, get stems + MIDI + X-Ray as a new project)
 
   const root = document.querySelector('.view[data-view="vibe"]');
   const lanes = $("vb-lanes"), ruler = $("vb-ruler"), playhead = $("vb-playhead");
@@ -516,6 +518,25 @@ export function createVibe(hooks) {
     if (ir.layers.length || history.version) history.newBranch(String(title || "Untitled Song").slice(0, 48));
     else if (title) history.renameProject(history.branch, String(title).slice(0, 48));
     ir = history.working; engine.setSong(ir); render(); hooks.syncUrl(); hooks.onProjectSwitch?.(history.branch);
+  }
+
+  // A finished Deconstruct always lands in a project of its own, like New Project in the sidebar: the song open now
+  // is never touched (an untouched blank song is reused instead of leaving an empty one behind).
+  async function openDeconstructed(song, message) {
+    leaveAb();
+    engine.stop(); engine.pos = 0; loopId = null; engine.loop = null;
+    if (ir.layers.length || history.version) history.newBranch(String(song.title || "Deconstructed Track").slice(0, 48));
+    setWorking({ ...song, id: `song-${Date.now().toString(36)}` }, { commit: message || `Deconstructed ${song.title}` });
+    hooks.showTracks?.();
+    hooks.syncUrl(); hooks.onProjectSwitch?.(history.branch);
+    ensureLoaded();
+    return history.branch;
+  }
+  function patchXray(fields, message = null) {
+    leaveAb();
+    if (!ir.xray) return false;
+    setWorking({ ...ir, xray: { ...ir.xray, ...fields } }, { commit: message });
+    return true;
   }
 
   function newProject() {
@@ -881,6 +902,7 @@ export function createVibe(hooks) {
     if (document.activeElement !== title) title.value = ir.title || "";
     title.size = Math.max(4, title.value.length + 1);
     $("vv-meta").textContent = `${ir.bpm} BPM · ${keyLabel(ir.key)}`;
+    dec?.syncHeader();
     $("vv-stage").hidden = empty;
     $("vv-strip").hidden = empty;
     $("vv-empty").hidden = !empty;
@@ -972,6 +994,15 @@ export function createVibe(hooks) {
       const d = `${curvePath(upper)} ${curvePath(lower.reverse(), false)} Z`;
       svg.append(svgEl("path", { d, fill: `var(${LAYER_VARS[li % LAYER_VARS.length]})`, class: "vv-band" }));
     });
+    // A deconstructed track: its measured loudness over time, a quiet ridge under the editable curve.
+    const real = ir.xray?.energyCurve?.total;
+    if (real?.length > 1 && ir.xray.durationSec > 0) {
+      const toX = (i) => ((((i / (real.length - 1)) * ir.xray.durationSec) * ir.bpm) / 60 / L) * w;
+      const ridge = real.map((v, i) => [toX(i), eY(Math.max(0, Math.min(1, v)))]);
+      const rd = curvePath(ridge);
+      svg.append(svgEl("path", { d: `${rd} L${ridge[ridge.length - 1][0].toFixed(1)} ${h} L0 ${h} Z`, fill: "var(--ink)", opacity: "0.045", class: "vv-real" }));
+      svg.append(svgEl("path", { d: rd, fill: "none", stroke: "var(--ink)", "stroke-width": "1.2", "stroke-dasharray": "2 4", opacity: "0.28", class: "vv-real" }));
+    }
     // Energy curve: soft fill beneath, the line, a handle per section.
     const line = Array.from({ length: N }, (_, c) => [xOf(c), eY(energyAt(xOf(c)))]);
     const d = curvePath(line);
@@ -2919,6 +2950,8 @@ export function createVibe(hooks) {
       studioRender: r ? { id: r.id, status: r.status } : null,
       studioStems: ir.stemSet ? { sessionId: ir.stemSet.sessionId, notLoaded: ir.stemSet.stems.filter((st) => !ir.layers.some((l) => l.stemUrl === st.url)).map((st) => st.name) } : null,
       jobsRunning: [...jobs.values()].map((j) => ({ task: j.task, status: j.status })),
+      ...(ir.xray ? { deconstructed: { jobId: ir.xray.jobId, dnaSavedId: ir.xray.dnaSavedId, fallbacks: ir.xray.fallbacks.length, midiLayersMuted: ir.layers.filter((l) => !isStem(l) && l.muted).map((l) => l.id) } } : {}),
+      ...(dec?.isActive() ? { deconstructJob: dec.job } : {}),
     };
   }
 
@@ -2983,6 +3016,19 @@ export function createVibe(hooks) {
     return caps;
   }
   refreshCaps();
+  dec = createDeconstructController({
+    getCaps: () => caps,
+    refreshCaps: (force) => refreshCaps(force),
+    getSong: () => (ab ? ab.head : ir),
+    openSong: (song, message) => openDeconstructed(song, message),
+    patchXray: (fields, message) => patchXray(fields, message),
+    toast: (t) => hooks.toast(t),
+    onStateChange: () => dec?.syncHeader(),
+  });
+  dec.mountHeader(document.querySelector(".vv-head"), $("vv-starters"));
+  // "+ Starter" folds to "+" when a crowded header needs the room (see .vv-head container rules).
+  $("vv-starters").replaceChildren("+", el("span", "vv-lbl", " Starter"));
+  $("vv-starters").setAttribute("aria-label", "Starter");
   new ResizeObserver(() => { drawClips(); drawPlayhead(engine.pos); }).observe(lanes);
 
   // Resume following renders still in flight from an earlier visit.
@@ -2991,6 +3037,7 @@ export function createVibe(hooks) {
   }
 
   render(); ensureLoaded();
+  dec.resume();
 
   return {
     // Piano Roll edits land in the working song as they happen; one commit when the roll closes or moves on.
@@ -3071,6 +3118,13 @@ export function createVibe(hooks) {
     get ir() { return ir; },
     get caps() { return caps; },
     refreshCaps,
+    // Deconstruct: the same controller the header buttons use, for the Producer and the UI manifest.
+    deconstruct: dec,
+    onDeconstructAction: {
+      open_deconstruct: () => dec.openPicker(),
+      save_dna: async ({ title, slug } = {}) => `Saved DNA: ${await dec.saveCurrentDna({ title, slug })}`,
+      open_xray: () => dec.openXray(),
+    },
     catalog,
     context,
     applyPatch: applyAssistantPatch,

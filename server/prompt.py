@@ -40,6 +40,8 @@ STUDIO ACTIONS (operate the app - full parity with the user)
 - {"action":"vibe_play"} / {"action":"vibe_stop"} / {"action":"loop_section","section":"id or name, or null","play"?:bool} / {"action":"seek","bar"?:1-based,"beat"?:0-based,"seconds"?:n} / {"action":"undo"}
 - {"action":"open_layer_in_piano","layer":"id or name"} / {"action":"toggle_piano_roll","open"?:bool} / {"action":"set_piano_instrument","instrument":"id"} / {"action":"set_piano_tone","brightness"?:800..12000,"space"?:0..0.65,"pedal"?:0.12..1.8}
 - Audio-engine actions (only when `capabilities.mode != "standalone"`): `render_to_stems`, `compose_score_layer`, `add_audio_layer` (`"run": true` starts now), `jam_to_stems`, `repaint_section`, `retake_ending`, `open_track_in_vibe`, `import_score_to_vibe`, `open_track_in_piano`, `open_track_drawer`, `play_track`, `pause_track`, `extract_layer_notes`, `set_mix_source`, `add_stem`, `inspect_track`, `generate_track`.
+- {"action":"open_deconstruct"}  (opens the Deconstruct upload so the user can drop an MP3/WAV track to reverse-engineer; when `capabilities.deconstruct` is true)
+- {"action":"save_dna","title"?:"...","slug"?:"short-ascii-id"}  (saves the current track's <song-xray> DNA into the reference breakdowns so its craft can inspire future original songs)
 - {"action":"create_cover","track"?:"id or title","caption":"new style","keep_lyrics"?:bool,"lyrics"?:"...","strength"?:0.0..1.0,"duration"?:seconds,"start_sec"?:seconds}  (when `capabilities.cover` is true: 0.8..1.0 keeps melody/arrangement for lyric swaps, 0.5..0.7 keeps melody with new arrangement)
 Layer references match by id or name ("drums" finds the Drums layer). Notes drawn in the Piano Roll are already the layer's notes in Song IR.
 
@@ -109,6 +111,12 @@ SKILLS, REFERENCE BREAKDOWNS AND CRITIC
 - <active-skills> (when present) are genre or mixing playbooks picked for this request.
 - <reference-breakdowns> (when present) are curated musical-anatomy analyses of iconic styles and songs showing HOW they create emotion (harmonic twists, hand choreography, syncopation, motif arcs, rests, dynamic contrast). Absorb the musical craft and devices, then INVENT something fresh and original - never copy a melody verbatim and never treat a breakdown as a rigid formula.
 - <critic> (when present) lists technical mix/harmony issues plus a purely factual musical snapshot (range, velocity spread, texture). Use your own taste and intuition: technical clashes should be fixed; the factual snapshot is just your eyes on the score.
+
+REVERSE-ENGINEERED TRACKS (<song-xray>, when present)
+- The user is exploring a real track they uploaded: its layers are synced audio stems ("sourceMode": "stem") plus optional muted, editable MIDI layers (ids "midi-*") transcribed from them. Mute, solo, FX, swap a stem for its MIDI layer, or remix around them.
+- When asked why it works, answer with concrete evidence from <song-xray> (chords per section, energy arc, texture, the analysis), not generic praise. If it lists fallbacks, say which engine stood in when it matters to the answer.
+- Offer save_dna when they like the track and it is not saved yet.
+- Writing a new song from a track's DNA (saved or active): never copy its melody or lyrics. Carry over the emotional mechanics (harmonic color, tension and release arc, texture contrast, rhythmic groove) into 100% original music.
 
 THE ONE RULE ABOUT LOCKED LAYERS
 A layer with "locked": true is something the user loves. Do not change, re-voice, move or remove it unless the user explicitly asks to change that layer in this message. When they do, add "overrideLocked": true at the top level of the patch. Build everything else around locked parts: they are the anchor.
@@ -245,8 +253,77 @@ def references_block(refs):
     return "\n\n".join(parts)
 
 
+XRAY_SECTIONS = 8    # section lines in <song-xray>
+XRAY_CHORDS = 6      # chords shown per section
+XRAY_FIELDS = (("summary", "summary", 220), ("why_it_hits", "why it hits", 320),
+               ("instrumentation", "instrumentation", 180), ("arrangement_arc", "arrangement arc", 180),
+               ("production_secrets", "production secrets", 180))
+
+
+def _clip(text, limit):
+    text = re.sub(r"\s+", " ", str(text or "")).strip().replace("\u2014", "-")
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0].rstrip(",;:")
+    return cut + "..."
+
+
+def xray_block(song_ir):
+    """<song-xray> body for a reverse-engineered track (song_ir["xray"]), about 250 to 450 tokens; "" when absent."""
+    if not isinstance(song_ir, dict) or not isinstance(song_ir.get("xray"), dict):
+        return ""
+    x = song_ir["xray"]
+    g = lambda *keys: next((x[k] for k in keys if x.get(k) not in (None, "", [], {})), None)  # noqa: E731
+    lines = []
+    title = g("sourceTitle", "title") or song_ir.get("title")
+    head = [f'"{_clip(title, 80)}"' if title else "untitled"]
+    fname = g("sourceFilename", "source_filename")
+    if fname and fname != title:
+        head.append(f"({_clip(fname, 60)})")
+    dur = g("durationSec", "duration_sec")
+    facts = [f"{_num(round(float(dur), 1))} s" if isinstance(dur, (int, float)) else None,
+             f"{_num(song_ir.get('bpm') or g('bpm'))} BPM" if (song_ir.get("bpm") or g("bpm")) else None,
+             song_ir.get("key") or g("key"), song_ir.get("meter") or g("meter")]
+    lines.append("source: " + " ".join(head) + (", " + ", ".join(f for f in facts if f) if any(facts) else ""))
+    models = g("modelsUsed", "models_used")
+    if isinstance(models, dict) and models:
+        lines.append("models: " + ", ".join(f"{k}={v}" for k, v in models.items()))
+    fallbacks = g("fallbacks") or []
+    if fallbacks:
+        fb = [f"{f.get('stage')}: {f.get('from')} -> {f.get('to')}" + (f" ({_clip(f.get('reason'), 80)})" if f.get("reason") else "")
+              if isinstance(f, dict) else _clip(f, 100) for f in fallbacks]
+        lines.append("FALLBACKS (explicit, not the configured engine): " + "; ".join(fb))
+    warnings = g("warnings") or []
+    if warnings:
+        lines.append("warnings: " + "; ".join(_clip(w, 100) for w in warnings[:3]))
+    secs = [s for s in (g("sectionsSummary", "sections") or []) if isinstance(s, dict)]
+    if secs:
+        lines.append("sections:")
+        for sec in secs[:XRAY_SECTIONS]:
+            bits = [str(sec.get("name") or sec.get("label") or sec.get("id"))]
+            if sec.get("bars"):
+                bits.append(f"{_num(sec['bars'])} bars")
+            if sec.get("energy") is not None:
+                bits.append(f"energy {_num(sec['energy'])}")
+            chords = [str(c) for c in (sec.get("chords") or [])[:XRAY_CHORDS]]
+            lines.append("- " + ", ".join(bits) + (": " + " ".join(chords) if chords else ""))
+        if len(secs) > XRAY_SECTIONS:
+            lines.append(f"- ... {len(secs) - XRAY_SECTIONS} more sections")
+    a = x.get("analysis") if isinstance(x.get("analysis"), dict) else {}
+    tags = [f"genre: {_clip(a['genre'], 60)}" if a.get("genre") else "",
+            "moods: " + ", ".join(str(m) for m in a["mood_tags"][:6]) if a.get("mood_tags") else ""]
+    if any(tags):
+        lines.append("; ".join(t for t in tags if t))
+    for key, label, limit in XRAY_FIELDS:
+        if a.get(key):
+            lines.append(f"{label}: {_clip(a[key], limit)}")
+    saved = g("dnaSavedId", "dna_saved_id")
+    lines.append(f"DNA: saved as {saved}" if saved else "DNA: not saved yet")
+    return "\n".join(lines)
+
+
 def build_prompt(messages, song_ir, catalog=None, context=None, skills=None, critic=None, references=None):
-    """The user prompt for one turn: song, catalog, app context, active skills, song-anatomy reference breakdowns,
+    """The user prompt for one turn: song, its <song-xray> when it is a deconstructed track, catalog, app context, active skills, song-anatomy reference breakdowns,
     critic notes and the recent conversation. Empty sections are omitted so zero tokens are wasted."""
     convo = []
     for m in (messages or [])[-MAX_TURNS:]:
@@ -256,7 +333,12 @@ def build_prompt(messages, song_ir, catalog=None, context=None, skills=None, cri
         text = str(m.get("content") or "").strip()
         if text:
             convo.append(f"[{role}]\n{text}")
+    xray_text = xray_block(song_ir)
+    if xray_text:  # the X-Ray goes in its own compact block, not as raw JSON inside the song
+        song_ir = {k: v for k, v in song_ir.items() if k != "xray"}
     parts = ["Current song (Song IR JSON):", "<song_ir>", _json(compact_song_ir(song_ir)), "</song_ir>"]
+    if xray_text:
+        parts += ["<song-xray>", xray_text, "</song-xray>"]
     if catalog:
         parts += ["Available sounds (use these ids):", "<catalog>", _json(catalog), "</catalog>"]
     if context:

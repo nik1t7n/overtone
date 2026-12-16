@@ -92,3 +92,44 @@ export function download(blob, name) {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 30000);
 }
+
+// ---------------------------------------------------------------- Deconstruct (music reverse-engineering)
+// The sidecar runs the pipeline; these calls start a job, follow it, cancel it, read its X-Ray and save its DNA.
+async function jsonOf(r, what) {
+  const text = await r.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch {}
+  if (!r.ok) {
+    const err = new Error(data?.error || data?.detail || `${what} failed (HTTP ${r.status})`);
+    err.status = r.status; err.body = data;
+    throw err;
+  }
+  return data;
+}
+
+// Upload one audio file. Returns { id, status, status_url, cancel_url, progress }.
+export async function startDeconstruct(file, { title, stages } = {}) {
+  const form = new FormData();
+  form.append("audio", file, file?.name || "track");
+  if (title) form.append("title", String(title));
+  for (const [k, v] of Object.entries(stages && typeof stages === "object" ? stages : {})) if (v != null && v !== "") form.append(k, String(v));
+  return jsonOf(await fetch("/api/vibe/deconstruct", { method: "POST", body: form }), "Deconstruct");
+}
+
+export async function pollDeconstructJob(jobId, { signal } = {}) {
+  return jsonOf(await fetch(`/api/vibe/jobs/${encodeURIComponent(jobId)}`, { signal, cache: "no-store" }), "Job status");
+}
+
+export async function cancelDeconstructJob(jobId) {
+  return jsonOf(await fetch(`/api/vibe/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" }), "Cancel");
+}
+
+export async function fetchDeconstructXray(jobId) {
+  return jsonOf(await fetch(`/api/vibe/deconstruct/${encodeURIComponent(jobId)}/xray`), "X-Ray");
+}
+
+// Save a track's DNA into knowledge/breakdowns/. Returns { ok, id, path, reference }.
+export async function saveDnaToLibrary({ title, slug, markdown, xray } = {}) {
+  const body = { title, slug, markdown, xray };
+  return jsonOf(await fetch("/api/references/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }), "Save DNA");
+}

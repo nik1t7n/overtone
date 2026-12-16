@@ -3,6 +3,7 @@
 import { HumRecorder, HUM_MAX_SECONDS, prepareHum, transcribeHum, scoreToMelody } from "./hum.js";
 import { fromABC } from "./abc.js";
 import { renderMarkdown } from "./markdown.js";
+import { deconstructBridge } from "./deconstruct_ui.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -19,6 +20,26 @@ function openBlockKind(text) {
     else if (m[1]) open = m[1];
   }
   return open;
+}
+
+// Deconstruct actions run through the same controller as the Vibe header buttons (open, save DNA, X-Ray).
+const DECONSTRUCT_ACTIONS = {
+  open_deconstruct: () => deconstructCtl().openPicker(),
+  save_dna: async ({ title, slug } = {}) => `Saved DNA: ${await deconstructCtl().saveCurrentDna({ title, slug })}`,
+  open_xray: () => deconstructCtl().openXray(),
+};
+function deconstructCtl() {
+  if (!deconstructBridge.controller) throw new Error("Deconstruct is not ready yet");
+  return deconstructBridge.controller;
+}
+// The UI manifest's deconstruct block, always from the live controller (job running, X-Ray, saved DNA).
+function withDeconstruct(context) {
+  const c = deconstructBridge.controller;
+  if (!c || !context || typeof context !== "object") return context;
+  const state = c.manifest();
+  if (context.ui && typeof context.ui === "object") context.ui.deconstruct = state;
+  if (context.capabilities && typeof context.capabilities === "object") context.capabilities.deconstruct = state.available;
+  return context;
 }
 
 const STORE = "studio.assistant.v1";
@@ -428,7 +449,7 @@ export function createAssistant(hooks) {
     try {
       const r = await fetch("/api/vibe/chat", {
         method: "POST", headers: { "Content-Type": "application/json" }, signal: ctrl.signal,
-        body: JSON.stringify({ messages: apiMessages(), songIr: hooks.song(), catalog: hooks.catalog(), context: hooks.context() }),
+        body: JSON.stringify({ messages: apiMessages(), songIr: hooks.song(), catalog: hooks.catalog(), context: withDeconstruct(hooks.context()) }),
       });
       if (!r.ok || !r.body) throw new Error(`Assistant unavailable (HTTP ${r.status})`);
       await readSse(r.body, (event, payload) => {
@@ -481,7 +502,7 @@ export function createAssistant(hooks) {
 
   async function runActions(list, reply, update) {
     for (const a of list) {
-      const fn = hooks.actions[a?.action];
+      const fn = hooks.actions[a?.action] || DECONSTRUCT_ACTIONS[a?.action];
       if (!fn) { reply.pills.push({ ok: false, text: `Unknown action ${a?.action}` }); update(); continue; }
       try { const label = await fn(a); if (label) reply.pills.push({ ok: true, text: label }); }
       catch (e) { reply.pills.push({ ok: false, text: String(e.message || e) }); }
@@ -815,6 +836,9 @@ export function createAssistant(hooks) {
     autoSize();
     requestAnimationFrame(() => { input.focus(); input.setSelectionRange(input.value.length, input.value.length); });
   }
+
+  // The X-Ray sheet's "Build an original" hands its prompt to the Producer here.
+  deconstructBridge.askProducer = (text) => { setOpen(true, { focus: false }); if (streaming) focusInput(text); else send(text); };
 
   return {
     send, note, setOpen, isOpen, setHint, focusInput, refreshChips: () => {}, startHum: startRecording, humFile: processHum, chooseFile: chooseDrop,

@@ -15,6 +15,8 @@ export function buildUiManifest({
   chats = {},
   hasAudio = false,
   hasDraft = false,
+  deconstructActive = false,
+  xray = null,
 } = {}) {
   const ffmpeg = caps?.export?.ffmpeg !== false;
   const formats = [];
@@ -64,6 +66,18 @@ export function buildUiManifest({
       guitarVoices: ["postpunk_guitar", "jazz_guitar", "steel_guitar", "eguitar", "rock_guitar", "pluck", "metal_guitar", "synth_guitar"],
       uiHint: "Hover tile sliders icon or right-click any layer to sculpt Tone & FX live",
     },
+    deconstruct: deconstructManifest({ caps, deconstructActive, xray }),
   };
   return ui;
+}
+
+// Deconstruct state the Producer sees: can it run here, is a job running, does this project carry an X-Ray.
+export function deconstructManifest({ caps = {}, deconstructActive = false, xray = null } = {}) {
+  return {
+    available: Boolean(caps?.deconstruct),
+    stages: caps?.deconstruct_stages || null,
+    activeJob: Boolean(deconstructActive),
+    hasXray: Boolean(xray),
+    dnaSavedId: xray?.dnaSavedId || null,
+  };
 }

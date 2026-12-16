@@ -70,6 +70,54 @@ OVERTONE_SHEETSAGE_DIR=/path/to/sheetsage2
 OVERTONE_SHEETSAGE_PYTHON=/path/to/sheetsage2/.venv/bin/python
 ```
 
+## Tier 5: Deconstruct (Music Reverse-Engineering)
+
+Drop any MP3, WAV, FLAC, OGG, M4A or AIFF track (up to 80 MB) into the studio and get it back as a living project: six synced stems you can mute, solo and run through FX, the beat grid and sections, chords per bar, editable MIDI layers, and a Musical X-Ray that explains why the track hits. The Producer reads the X-Ray, and one click saves the track's DNA into `knowledge/breakdowns/` so its craft can inspire future original songs.
+
+One command sets it up on the sidecar host:
+
+```bash
+make setup-deconstruct
+```
+
+It builds a dedicated Python environment and downloads the weights under `data/deconstruct-models/`. Then point the sidecar at that Python:
+
+```env
+OVERTONE_DECONSTRUCT_PYTHON=/path/to/deconstruct-venv/bin/python
+```
+
+### The five-stage pipeline
+
+Every stage is an independent block (`workers/deconstruct/`), run one job at a time in a fresh process (`workers/deconstruct_worker.py`) that exits when it is done, so no model stays in memory between jobs.
+
+| Stage | Default engine | What it gives | Variable (choices) |
+|---|---|---|---|
+| Stems | **BS-RoFormer-SW** | 6 stems: vocals, drums, bass, guitar, piano, other (48 kHz) | `OVERTONE_DECONSTRUCT_STEMS` (`bs-roformer`, `demucs`, `off`) |
+| Structure | **All-In-One** | BPM, beats, downbeats, functional sections | `OVERTONE_DECONSTRUCT_STRUCTURE` (`allin1`, `librosa`, `off`) |
+| Chords | **Chroma + Viterbi** | key, chords per bar, energy per stem | `OVERTONE_DECONSTRUCT_CHORDS` (`chroma`, `off`) |
+| MIDI | **YourMT3+** | multi-instrument MIDI layers on the beat grid | `OVERTONE_DECONSTRUCT_MIDI` (`yourmt3`, `off`) |
+| Listener | **NVIDIA Music Flamingo 8B** | the X-Ray: summary, why it hits, instrumentation, arrangement arc, production secrets, moods, genre | `OVERTONE_DECONSTRUCT_LISTENER` (`music-flamingo`, `off`) |
+
+A request can override any stage (`stems=demucs`, `listener=off`, ...). `OVERTONE_DECONSTRUCT_DEVICE` picks `mps`, `cuda` or `cpu` (default `auto`), `OVERTONE_DECONSTRUCT_MODELS_DIR` moves the weights and `OVERTONE_DECONSTRUCT_YOURMT3_DIR` points at a YourMT3 checkout.
+
+### No silent fallbacks
+
+What you configure is what runs. A stage that fails stops the job with its error and the stage name. Stems never fall back: Demucs runs only when you choose `demucs`. With `OVERTONE_DECONSTRUCT_ALLOW_FALLBACK=1` a structure, MIDI or listener stage may switch to its lighter engine, and every such switch is recorded as `{stage, from, to, reason}` in the job progress, the result, the studio UI and the Producer's view of the track. `models_used` always names the engine each stage really ran.
+
+### API
+
+| Route | Purpose |
+|---|---|
+| `POST /api/vibe/deconstruct` | multipart (`audio` or `file`), a raw audio body, or JSON `{audio_b64, filename, title, stages}`; answers `202` at once |
+| `GET /api/vibe/jobs/<id>` | live `progress` per stage, then `ready` with stem URLs and a summary, or `error` |
+| `POST /api/vibe/jobs/<id>/cancel` | stops a queued or running job |
+| `GET /api/vibe/deconstruct/<id>/xray` | the full X-Ray JSON |
+| `GET /api/vibe/deconstruct/<id>/dna` | the DNA breakdown as Markdown |
+| `GET /api/vibe/deconstruct/<id>/stems/<name>` | a stem as Opus (`?format=flac` for lossless) |
+| `POST /api/references/save` | saves DNA into `knowledge/breakdowns/<slug>.md` (works with or without the sidecar) |
+
+The studio server streams large uploads straight to the sidecar and caches finished stems in RAM with range requests, like the other stems.
+
 ## Two-Machine Setup (Laptop UI + Remote GPU / Mac Studio)
 
 Run the audio engines and sidecar on your workstation:

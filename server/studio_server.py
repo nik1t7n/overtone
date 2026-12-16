@@ -6,6 +6,8 @@
   `delta` text, `patch` and `actions` (parsed fenced blocks), `error`, `done`. The LLM is any provider
   server/llm.py supports. Before the prompt is built, matching skills/*/SKILL.md playbooks are picked
   (server/skills.py) and the song is audited (server/critic.py); both go into the prompt only when they apply.
+- POST /api/references/save writes a song-anatomy breakdown (e.g. a deconstructed track's DNA) into
+  knowledge/breakdowns/, standalone or with a sidecar; GET /api/references lists them.
 - GET /api/skills lists the installed skills. GET|HEAD /api/soundfont serves the General MIDI SoundFont
   (OVERTONE_SOUNDFONT, else the first .sf2/.sf3 in data/soundfonts/; `make soundfont` downloads one).
 - Everything else goes to an optional audio backend: the Overtone sidecar (OVERTONE_SIDECAR_URL, which fronts ACE
@@ -48,6 +50,9 @@ except ImportError:  # run as a script: python3 server/studio_server.py
 MAX_PCM_CACHE_BYTES = 128 * 1024 * 1024
 MAX_ASSET_CACHE_BYTES = 256 * 1024 * 1024  # covers, examples, scores and Demucs stems (~1.7 MB each)
 UPSTREAM_TIMEOUT_S = 300
+STREAM_BODY_ABOVE = 1024 * 1024  # request bodies past this go to the backend as they arrive, never held whole
+DECONSTRUCT_MAX_UPLOAD_BYTES = 80 * 1024 * 1024  # matches the sidecar: a full lossless WAV track
+IMMUTABLE = "public, max-age=31536000, immutable"
 DOWN_RETRY_S = 10  # after a failed connect, answer standalone for this long before trying the backend again
 UI_PREFIXES = ("/studio/", "/fonts/")
 SOUNDFONT_DIR = os.path.join(envfile.REPO_ROOT, "data", "soundfonts")
@@ -62,7 +67,9 @@ STATIC_TYPES = {
 LOOPBACK = ("127.0.0.1", "localhost", "::1", "0.0.0.0", "")
 
 STANDALONE_CAPABILITIES = {"stems": False, "lego": False, "repaint": False, "cover": False, "sheetsage2": False,
-                           "acemusic": False}
+                           "acemusic": False, "deconstruct": False, "deconstruct_stages": None}
+DECONSTRUCT_NEEDS_SIDECAR = ("Deconstruct requires the Overtone audio sidecar (set OVERTONE_SIDECAR_URL and run "
+                             "make setup-deconstruct)")
 STANDALONE_REPLIES = {
     "/api/info": {"readiness": "standalone", "mode": "standalone", "busy": False, "running": [], "queued": []},
     "/api/sessions": {"sessions": [], "more": False},
@@ -250,6 +257,36 @@ def _is_vibe_audio(path):
     """/api/vibe/audio/<job id>: a finished Lego, Repaint or Cover render, written once and never changed."""
     parts = path.split("/")
     return len(parts) == 5 and parts[1:4] == ["api", "vibe", "audio"] and bool(parts[4])
+
+
+def _is_deconstruct_stem(path):
+    """/api/vibe/deconstruct/<job id>/stems/<name>: a stem of a finished deconstruct job, never changed."""
+    parts = path.split("/")
+    return len(parts) == 7 and parts[1:4] == ["api", "vibe", "deconstruct"] and bool(re.fullmatch(r"[0-9a-f]{32}", parts[4])) \
+        and parts[5] == "stems" and bool(parts[6])
+
+
+def _is_deconstruct_xray(path):
+    parts = path.split("/")
+    return len(parts) == 6 and parts[1:4] == ["api", "vibe", "deconstruct"] \
+        and bool(re.fullmatch(r"[0-9a-f]{32}", parts[4])) and parts[5] == "xray"
+
+
+class _BodyReader:
+    """The rest of a request body as a file object, so http.client streams it to the backend in blocks."""
+
+    def __init__(self, rfile, length):
+        self.rfile, self.left = rfile, length
+
+    def read(self, n=-1):
+        if self.left <= 0:
+            return b""
+        n = self.left if n is None or n < 0 else min(n, self.left)
+        data = self.rfile.read(n)
+        self.left -= len(data)
+        if not data:
+            self.left = 0
+        return data
 
 
 def decode_opus_to_f32(ffmpeg, opus_bytes, expected_len):
@@ -473,6 +510,10 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
         if self.command in ("GET", "HEAD") and _is_vibe_audio(path):
             # Lego / Repaint / Cover audio is immutable too; the key keeps ?format=flac apart from the Opus copy.
             return ("GET:" + path + ("?" + query if query else ""), "public, max-age=86400")
+        if self.command in ("GET", "HEAD") and _is_deconstruct_stem(path):
+            return ("GET:" + path + ("?format=flac" if "format=flac" in query else ""), IMMUTABLE)
+        if self.command in ("GET", "HEAD") and _is_deconstruct_xray(path):
+            return ("GET:" + path, IMMUTABLE)
         if self.command == "GET":
             if path == "/examples.json":
                 return ("GET:" + path, "public, max-age=86400")
@@ -486,7 +527,7 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
     @staticmethod
     def _is_audio_key(key):
         path = key[4:].partition("?")[0] if key.startswith("GET:") else ""
-        return _is_stem_audio(path) or _is_vibe_audio(path)
+        return _is_stem_audio(path) or _is_vibe_audio(path) or _is_deconstruct_stem(path)
 
     def _send_cached(self, data, hdrs, cache_ctrl=None):
         self.send_response(200)
@@ -547,6 +588,13 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
             if self.command == "POST" and path == "/api/export/transcode":
                 self._export_transcode()
                 return
+            if self.command == "POST" and path == "/api/references/save":
+                self._save_reference()
+                return
+            if path.startswith("/api/vibe/deconstruct") and self.settings.upstream_kind != "sidecar":
+                self._drain_body()
+                self._send_json(503, {"error": DECONSTRUCT_NEEDS_SIDECAR, "mode": self._mode_name()})
+                return
             if self.command in ("GET", "HEAD"):
                 static = self._static_file()
                 if static is not None:
@@ -574,6 +622,29 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
             self._proxy()
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def _mode_name(self):
+        return self.settings.upstream_kind or "standalone"
+
+    def _save_reference(self):
+        try:
+            req = json.loads(self._drain_body() or b"{}")
+            if not isinstance(req, dict):
+                raise ValueError("send a JSON object")
+            xray = req.get("xray")
+            if xray is not None and not isinstance(xray, dict):
+                raise ValueError("xray must be an object")
+            markdown = req.get("markdown")
+            if markdown is not None and not isinstance(markdown, str):
+                raise ValueError("markdown must be a string")
+            out = references.save_breakdown(req.get("title"), markdown=markdown, xray=xray, slug=req.get("slug"))
+        except ValueError as e:
+            self._send_json(400, {"ok": False, "error": str(e)})
+            return
+        except OSError as e:
+            self._send_json(500, {"ok": False, "error": f"could not write the breakdown: {e}"})
+            return
+        self._send_json(200, {"ok": True, **out})
 
     def _standalone(self):
         up = self.settings.upstream
@@ -606,7 +677,15 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
                 return
 
         body = None
-        if "Content-Length" in self.headers:
+        length = int(self.headers.get("Content-Length") or 0) if "Content-Length" in self.headers else None
+        if path == "/api/vibe/deconstruct" and length and length > DECONSTRUCT_MAX_UPLOAD_BYTES:
+            self.close_connection = True  # the body stays unread
+            self._send_json(413, {"error": f"upload is larger than {DECONSTRUCT_MAX_UPLOAD_BYTES // 2**20} MB"})
+            return
+        if length is not None and length > STREAM_BODY_ABOVE and asset_key is None:
+            body = _BodyReader(self.rfile, length)
+            self.close_connection = True  # a body cut short by a failed upload must not poison keep-alive
+        elif length is not None:
             body = self._drain_body()
 
         fwd_headers = {k: v for k, v in self.headers.items()
@@ -630,6 +709,7 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self._send_json(503, {"error": "the audio backend is not reachable", "mode": "standalone"})
             return
+        conn.blocksize = 1 << 18  # streamed uploads go out in 256 KB blocks
         try:
             conn.request(self.command, upstream_path, body=body, headers=fwd_headers)
             resp = conn.getresponse()
