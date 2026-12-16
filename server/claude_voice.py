@@ -266,7 +266,10 @@ def find_claude_binary():
 
 
 def heard(prompt_text) -> str:
-    return (prompt_text or "").strip()
+    # Strip Claude CLI's own inline Unicode VU-meter block chars (U+2581..U+2588) and leading/trailing whitespace.
+    raw = prompt_text or ""
+    cleaned = "".join(ch for ch in raw if not ("\u2581" <= ch <= "\u2588"))
+    return cleaned.strip()
 
 
 class ClaudeVoiceBridge:

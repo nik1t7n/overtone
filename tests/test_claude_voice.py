@@ -12,6 +12,8 @@ class TestClaudeVoiceVTScreen(unittest.TestCase):
         # Move back to row 1 col 3 and clear to end of line, write spoken Russian text
         vt.feed("\x1b[1;3H\x1b[KСделай барабаны помягче в припеве".encode("utf-8"))
         self.assertEqual(vt.prompt_text(), "Сделай барабаны помягче в припеве")
+        self.assertEqual(claude_voice.heard("\u2581"), "")
+        self.assertEqual(claude_voice.heard("\u2585 Привет бро"), "Привет бро")
 
     def test_terminal_queries_reply_for_ink(self):
         vt = claude_voice.VTScreen(rows=10, cols=80)

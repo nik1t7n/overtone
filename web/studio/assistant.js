@@ -806,7 +806,12 @@ export function createAssistant(hooks) {
     });
   }
 
-  // ---------- Native Claude Voice Chat (falls back to browser SpeechRecognition when claude CLI is absent)
+  // ---------- Native Claude Voice dictation (inline inside the composer, zero banners or layout shift)
+  const MIC_SVG = {
+    idle: '<svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><rect x="7.25" y="2.75" width="5.5" height="9.5" rx="2.75" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M4.75 9.5a5.25 5.25 0 0 0 10.5 0M10 14.75v2.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+    active: '<svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><rect x="7" y="2.5" width="6" height="10" rx="3" fill="currentColor"/><path d="M4.75 9.5a5.25 5.25 0 0 0 10.5 0M10 14.75v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+    spin: '<span class="as-vspin" aria-hidden="true"></span>',
+  };
   const voice = {
     engine: null,        // "claude-cli" | "browser" | null
     active: false,
@@ -815,13 +820,14 @@ export function createAssistant(hooks) {
     prefix: "",
     heard: "",
     poll: 0,
-    startedAt: 0,
     recog: null,
     pressAt: 0,
     holdTriggered: false,
+    origPlaceholder: input.placeholder,
   };
   const voiceBtn = $("as-voice");
-  const voiceBar = $("as-voice-bar");
+  const voiceMeter = $("as-vmeter");
+  const composeBox = input.closest(".vb-input");
 
   async function probeVoice() {
     try {
@@ -830,19 +836,14 @@ export function createAssistant(hooks) {
         const s = await r.json();
         if (s.available && s.engine === "claude-cli") {
           voice.engine = "claude-cli";
-          if (voiceBtn) voiceBtn.dataset.tip = "Claude Voice · click or hold (⌥Space)";
           fetch("/api/voice/warm", { method: "POST" }).catch(() => {});
           return;
         }
       }
     } catch {}
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (SR) {
-      voice.engine = "browser";
-      if (voiceBtn) voiceBtn.dataset.tip = "Voice chat · click or hold (⌥Space)";
-    } else if (voiceBtn) {
-      voiceBtn.hidden = true;
-    }
+    if (SR) voice.engine = "browser";
+    else if (voiceBtn) voiceBtn.hidden = true;
   }
 
   function applyVoiceDraft(heardText) {
@@ -853,29 +854,19 @@ export function createAssistant(hooks) {
     autoSize();
   }
 
-  function renderVoiceBar() {
-    if (!voiceBar || !voiceBtn) return;
-    voiceBtn.classList.toggle("listening", voice.active && !voice.warming);
-    voiceBtn.classList.toggle("warming", voice.warming);
-    voiceBtn.setAttribute("aria-pressed", String(voice.active || voice.warming));
-    if (!voice.active && !voice.warming && !voice.finalizing) {
-      voiceBar.hidden = true;
-      voiceBar.replaceChildren();
-      return;
-    }
-    voiceBar.hidden = false;
-    voiceBar.replaceChildren();
-    const dot = el("span", `as-voice-dot${voice.warming ? " warm" : ""}`);
-    const tag = voice.engine === "claude-cli" ? "Claude Voice" : "Voice";
-    const statusText = voice.warming ? `Starting ${tag}...` : voice.finalizing ? `Finishing ${tag}...` : `Listening · ${tag}`;
-    const lbl = el("span", "as-voice-lbl", statusText);
-    const wave = el("span", "as-voice-wave");
-    wave.innerHTML = "<i></i><i></i><i></i><i></i>";
-    if (voice.warming || voice.finalizing) wave.hidden = true;
-    const cancelB = btn("btn ghost as-voice-act", "Cancel", () => cancelVoice());
-    const sendB = btn("btn as-voice-act is-send", "Done & Send", () => stopVoice({ sendAfter: true }));
-    sendB.disabled = voice.warming || voice.finalizing;
-    voiceBar.append(dot, wave, lbl, el("span", "grow"), cancelB, sendB);
+  function renderVoiceUI() {
+    if (!voiceBtn) return;
+    const busy = voice.warming || voice.finalizing;
+    voiceBtn.classList.toggle("listening", voice.active && !busy);
+    voiceBtn.classList.toggle("busy", busy);
+    voiceBtn.setAttribute("aria-pressed", String(voice.active));
+    voiceBtn.innerHTML = busy ? MIC_SVG.spin : voice.active ? MIC_SVG.active : MIC_SVG.idle;
+    const tip = voice.warming ? "Starting dictation..." : voice.finalizing ? "Finishing dictation..." : voice.active ? "Finish dictating  ⌘D · Esc cancel" : "Dictate  ⌘D";
+    voiceBtn.dataset.tip = tip;
+    voiceBtn.setAttribute("aria-label", tip);
+    if (voiceMeter) voiceMeter.hidden = !(voice.active && !busy);
+    if (composeBox) composeBox.classList.toggle("is-listening", voice.active);
+    input.placeholder = voice.warming ? "Starting dictation..." : voice.active ? "Listening..." : voice.origPlaceholder;
   }
 
   async function startVoice() {
@@ -885,17 +876,16 @@ export function createAssistant(hooks) {
     setOpen(true, { focus: false });
     voice.prefix = input.value.trim();
     voice.heard = "";
-    voice.startedAt = Date.now();
     if (voice.engine === "claude-cli") {
       voice.warming = true;
-      renderVoiceBar();
+      renderVoiceUI();
       try {
         const r = await fetch("/api/voice/start", { method: "POST" });
         const d = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(d.error || "Could not start Claude Voice");
+        if (!r.ok) throw new Error(d.error || "Could not start dictation");
         voice.warming = false;
         voice.active = true;
-        renderVoiceBar();
+        renderVoiceUI();
         setSending(Boolean(streaming));
         clearInterval(voice.poll);
         voice.poll = setInterval(async () => {
@@ -906,17 +896,16 @@ export function createAssistant(hooks) {
             const sd = await sr.json();
             if (sd.text && sd.text !== voice.heard) applyVoiceDraft(sd.text);
           } catch {}
-        }, 90);
+        }, 80);
       } catch (e) {
         voice.warming = false;
         voice.active = false;
-        renderVoiceBar();
+        renderVoiceUI();
         setSending(Boolean(streaming));
         hooks.toast?.(String(e.message || e));
       }
       return;
     }
-    // Browser SpeechRecognition fallback
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     const rec = new SR();
     rec.continuous = true;
@@ -934,16 +923,16 @@ export function createAssistant(hooks) {
     };
     rec.onerror = (ev) => {
       if (ev.error !== "aborted") hooks.toast?.(`Voice error: ${ev.error}`);
-      voice.active = false; voice.recog = null; renderVoiceBar(); setSending(Boolean(streaming));
+      voice.active = false; voice.recog = null; renderVoiceUI(); setSending(Boolean(streaming));
     };
     rec.onend = () => {
-      if (voice.active) { voice.active = false; voice.recog = null; renderVoiceBar(); setSending(Boolean(streaming)); }
+      if (voice.active) { voice.active = false; voice.recog = null; renderVoiceUI(); setSending(Boolean(streaming)); }
     };
     voice.recog = rec;
     voice.active = true;
-    renderVoiceBar();
+    renderVoiceUI();
     setSending(Boolean(streaming));
-    try { rec.start(); } catch (e) { voice.active = false; voice.recog = null; renderVoiceBar(); hooks.toast?.(String(e.message || e)); }
+    try { rec.start(); } catch (e) { voice.active = false; voice.recog = null; renderVoiceUI(); hooks.toast?.(String(e.message || e)); }
   }
 
   async function stopVoice({ sendAfter = false } = {}) {
@@ -952,14 +941,14 @@ export function createAssistant(hooks) {
     voice.active = false;
     if (voice.engine === "claude-cli") {
       voice.finalizing = true;
-      renderVoiceBar();
+      renderVoiceUI();
       try {
         const r = await fetch("/api/voice/stop", { method: "POST" });
         const d = await r.json().catch(() => ({}));
         if (d.text) applyVoiceDraft(d.text);
       } catch {}
       voice.finalizing = false;
-      renderVoiceBar();
+      renderVoiceUI();
       setSending(Boolean(streaming));
       if (sendAfter && input.value.trim()) send(input.value);
       else input.focus();
@@ -967,7 +956,7 @@ export function createAssistant(hooks) {
     }
     try { voice.recog?.stop(); } catch {}
     voice.recog = null;
-    renderVoiceBar();
+    renderVoiceUI();
     setSending(Boolean(streaming));
     if (sendAfter && input.value.trim()) send(input.value);
     else input.focus();
@@ -984,8 +973,14 @@ export function createAssistant(hooks) {
     voice.recog = null;
     input.value = voice.prefix;
     autoSize();
-    renderVoiceBar();
+    renderVoiceUI();
     setSending(Boolean(streaming));
+  }
+
+  function toggleVoice() {
+    if (voice.active) stopVoice({ sendAfter: false });
+    else if (voice.warming) cancelVoice();
+    else startVoice();
   }
 
   // ---------- wiring
@@ -1004,12 +999,9 @@ export function createAssistant(hooks) {
       const heldMs = Date.now() - voice.pressAt;
       if (voice.holdTriggered) {
         voice.holdTriggered = false;
-        // Short tap (< 360ms) keeps listening until next tap; long press (> 360ms) acts as push-to-talk.
         if (heldMs >= 360 && voice.active) stopVoice({ sendAfter: false });
-      } else if (voice.active) {
-        stopVoice({ sendAfter: false });
-      } else if (voice.warming) {
-        cancelVoice();
+      } else {
+        toggleVoice();
       }
     };
   }
@@ -1035,7 +1027,7 @@ export function createAssistant(hooks) {
   if ($("as-rail-hist")) $("as-rail-hist").onclick = () => { setOpen(true, { focus: false }); setTimeout(openChatPop, 180); };
   document.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "j") { e.preventDefault(); setOpen(!isOpen()); }
-    else if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === "Space") { e.preventDefault(); if (voice.active) stopVoice({ sendAfter: false }); else startVoice(); }
+    else if (((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "d") || (e.altKey && !e.metaKey && !e.ctrlKey && e.code === "Space")) { e.preventDefault(); toggleVoice(); }
     else if (e.key === "Escape" && (voice.active || voice.warming)) { e.preventDefault(); cancelVoice(); }
     else if (e.key === "Escape" && hum.rec) cancelRecording();
   });
