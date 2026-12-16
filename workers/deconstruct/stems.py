@@ -91,6 +91,68 @@ def _read_mix(wav_path, sr_out):
     return resample_audio(x[:, :2], sr, sr_out).T.copy()  # [2, n]
 
 
+def _demix_track_safe(config, model, mix, device):
+    """Bit-exact overlap-add matching bs_roformer.demix_track, but keeps the full-track result/counter buffers on CPU
+    and synchronizes per chunk via .cpu() so Apple Silicon MPS never piles up dozens of unsynchronized GPU command
+    buffers and segfaults on long tracks."""
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+
+    if hasattr(config.inference, "chunk_size"):
+        C = int(config.inference.chunk_size)
+    elif hasattr(config, "audio") and hasattr(config.audio, "chunk_size"):
+        C = int(config.audio.chunk_size)
+    else:
+        C = 588800
+    N = int(config.inference.num_overlap)
+    step = max(1, C // N)
+    fade = C // 10
+    border = C - step
+
+    orig_len = mix.shape[1]
+    padded = orig_len > 2 * border and border > 0
+    if padded:
+        mix = F.pad(mix, (border, border), mode="reflect")
+
+    windowing = torch.ones(C, dtype=torch.float32)
+    if fade > 0:
+        windowing[:fade] *= torch.linspace(0.0, 1.0, fade)
+        windowing[-fade:] *= torch.linspace(1.0, 0.0, fade)
+
+    instruments = ([config.training.target_instrument] if config.training.target_instrument is not None
+                   else list(config.training.instruments))
+    result = torch.zeros((len(instruments),) + tuple(mix.shape), dtype=torch.float32)
+    counter = torch.zeros((len(instruments),) + tuple(mix.shape), dtype=torch.float32)
+
+    total_length = mix.shape[1]
+    i = 0
+    with torch.no_grad():
+        while i < total_length:
+            part = mix[:, i:i + C]
+            length = part.shape[-1]
+            if length < C:
+                if length > C // 2 + 1:
+                    part = F.pad(part, (0, C - length), mode="reflect")
+                else:
+                    part = F.pad(part, (0, C - length, 0, 0), mode="constant", value=0.0)
+            x = model(part.unsqueeze(0).to(device))[0].detach().to("cpu", dtype=torch.float32)
+            w = windowing.clone()
+            if i == 0 and fade > 0:
+                w[:fade] = 1.0
+            elif i + C >= total_length and fade > 0:
+                w[-fade:] = 1.0
+            result[..., i:i + length] += x[..., :length] * w[:length]
+            counter[..., i:i + length] += w[:length]
+            i += step
+
+    estimated = (result / counter.clamp_min(1e-8)).numpy()
+    np.nan_to_num(estimated, copy=False, nan=0.0)
+    if padded:
+        estimated = estimated[..., border:-border]
+    return {k: v for k, v in zip(instruments, estimated)}
+
+
 def _separate_bs_roformer(wav_path, device):
     """Returns ({name: [2, n]}, model_sr, meta). Raises on any failure; the caller turns it into StageError."""
     import torch
@@ -119,7 +181,7 @@ def _separate_bs_roformer(wav_path, device):
     mix = torch.from_numpy(_read_mix(wav_path, msr))
     log(f"stems: bs-roformer separating {mix.shape[1] / msr:.1f}s on {device}")
     try:
-        res, _ = bs_roformer.demix_track(config, model, mix, device)
+        res = _demix_track_safe(config, model, mix, device)
     finally:
         del model
         free_torch_memory()
