@@ -85,8 +85,45 @@ def viterbi(log_emit, p_stay=P_STAY):
     return path
 
 
+def grid_period(times, fallback):
+    """The grid's normal step: median interval when there are enough of them, else the tempo-derived fallback."""
+    import statistics
+    gaps = [b - a for a, b in zip(times[:-1], times[1:]) if b > a]
+    if len(gaps) >= 3:
+        return statistics.median(gaps)
+    return fallback
+
+
+def fill_grid(times, period, duration, max_gap=1.5):
+    """Fill the holes a tracker leaves where its cue is missing (beats and downbeats come mostly from drums, so a
+    drumless intro, breakdown or tail has none). Every gap wider than max_gap periods gets evenly spaced points:
+    between two detected times it is split into round(gap / period) equal parts; before the first and after the
+    last it is stepped at the period from the detected point, so the filled grid keeps the detected phase."""
+    times = sorted(t for t in times if 0.0 <= t < duration)
+    if not times or period <= 0:
+        return times
+    out = []
+    t = times[0] - period
+    while t > 0.35 * period:  # a lead-in shorter than that stays a pickup before the first full step
+        out.append(t)
+        t -= period
+    out.reverse()
+    for a, b in zip(times[:-1], times[1:]):
+        out.append(a)
+        if b - a > max_gap * period:
+            n = max(1, round((b - a) / period))
+            out += [a + (b - a) * k / n for k in range(1, n)]
+    out.append(times[-1])
+    t = times[-1] + period
+    while t < duration - 0.35 * period:
+        out.append(t)
+        t += period
+    return [round(x, 4) for x in out]
+
+
 def beat_grid(structure, duration):
-    """Beat and bar boundaries (seconds) from the structure stage, or a grid built from bpm, offset and meter."""
+    """Beat and bar boundaries (seconds) from the structure stage, with gaps filled (see fill_grid), or a grid
+    built from bpm, offset and meter when the tracker gave too little."""
     bpm = float(structure.get("bpm") or 120.0)
     bpb = int(str(structure.get("meter") or "4/4").split("/")[0] or 4)
     spb = 60.0 / max(30.0, bpm)
@@ -94,9 +131,11 @@ def beat_grid(structure, duration):
     beats = [float(b) for b in (structure.get("beats") or []) if 0 <= float(b) < duration]
     if len(beats) < 4:
         beats = [off + i * spb for i in range(int((duration - off) / spb) + 1)]
+    beats = fill_grid(beats, grid_period(beats, spb), duration)
     downbeats = [float(b) for b in (structure.get("downbeats") or []) if 0 <= float(b) < duration]
     if len(downbeats) < 2:
         downbeats = beats[::bpb]
+    downbeats = fill_grid(downbeats, grid_period(downbeats, spb * bpb), duration)
     return beats, downbeats
 
 

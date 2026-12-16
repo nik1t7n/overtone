@@ -431,17 +431,29 @@ export function createDeconstructController(ctx) {
     tickClock();
   }
 
-  // ---------- reattach after a reload
+  // ---------- reattach after a reload or open a finished job via ?deconstruct=<jobId>
   function resume() {
+    if (job) return false;
     let saved = null;
-    try { saved = JSON.parse(sessionStorage.getItem(JOB_KEY) || "null"); } catch {}
-    if (!saved?.id || job) return false;
+    try {
+      const u = new URL(location.href);
+      const qid = (u.searchParams.get("deconstruct") || "").trim();
+      if (/^[a-f0-9]{16,64}$/i.test(qid)) {
+        saved = { id: qid, title: "Loading deconstructed track...", fileName: "", startedAt: Date.now() };
+        u.searchParams.delete("deconstruct");
+        history.replaceState(null, "", `${u.pathname}${u.search}${u.hash}`);
+      }
+    } catch {}
+    if (!saved) {
+      try { saved = JSON.parse(sessionStorage.getItem(JOB_KEY) || "null"); } catch {}
+    }
+    if (!saved?.id) return false;
     job = { id: saved.id, title: saved.title || "Deconstruct", fileName: saved.fileName || "", startedAt: saved.startedAt || Date.now(), phase: "running", progress: null, stems: null, error: null, failures: 0 };
     ensureDom();
     openSheet();
     setCollapsed(true);
     render();
-    schedulePoll(200);
+    schedulePoll(100);
     return true;
   }
 

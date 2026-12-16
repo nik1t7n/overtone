@@ -256,6 +256,26 @@ class ListenerParseTest(unittest.TestCase):
         self.assertEqual(a["mood_tags"], ["tender", "nocturnal"])
 
 
+class GridFillTest(unittest.TestCase):
+    def test_late_first_downbeat_gets_bars_back_in_phase(self):
+        from workers.deconstruct import chords
+        # drumless intro: the tracker's first downbeat is at 63.4 s, bars are 3.0 s afterwards
+        detected = [63.4 + 3.0 * i for i in range(10)]
+        filled = chords.fill_grid(detected, chords.grid_period(detected, 3.0), 100.0)
+        intro = [t for t in filled if t < 63.4]
+        self.assertEqual(len(intro), 20)                          # 3.4, 6.4, ... 60.4: one bar every 3.0 s
+        self.assertAlmostEqual(intro[0], 3.4, places=3)
+        self.assertTrue(all(abs(b - a - 3.0) < 1e-6 for a, b in zip(filled[:-1], filled[1:])))
+        self.assertAlmostEqual(filled[-1], 96.4, places=3)        # the tail after the last downbeat is filled too
+
+    def test_breakdown_gap_split_evenly_between_detected_downbeats(self):
+        from workers.deconstruct import chords
+        detected = [0.0, 3.0, 6.0, 9.0, 21.2, 24.2, 27.2]         # drums drop out between 9.0 and 21.2
+        filled = chords.fill_grid(detected, chords.grid_period(detected, 3.0), 30.0)
+        self.assertEqual([round(t, 2) for t in filled if 9.0 <= t <= 21.2], [9.0, 12.05, 15.1, 18.15, 21.2])
+        self.assertEqual(chords.fill_grid([0.0, 3.0, 6.0], 3.0, 9.0), [0.0, 3.0, 6.0])  # nothing missing: unchanged
+
+
 @unittest.skipUnless(HAS_LIBROSA, "needs numpy, soundfile and librosa (the deconstruct env)")
 class ChordsTest(unittest.TestCase):
     def test_progression_key_and_energy_curve(self):
@@ -285,6 +305,41 @@ class ChordsTest(unittest.TestCase):
             self.assertTrue(all(0.0 <= v <= 1.0 for v in vals))
         self.assertGreater(max(curve["stems"]["guitar"]), 0.5)
         self.assertEqual(max(curve["stems"]["piano"]), 0.0)
+
+    def _long_track(self, d, n_bars):
+        """C G Am F repeated, one chord per 1.0 s bar (2/4 at 120 BPM)."""
+        import numpy as np
+        env = np.minimum(1.0, np.linspace(0, 40, SR)) * np.linspace(1.0, 0.6, SR)
+        y = np.concatenate([(sum(_tone(np, p, SR) for p in PROG[i % 4][0]) * 0.06 + _tone(np, PROG[i % 4][1], SR, 3) * 0.12) * env
+                            for i in range(n_bars)])
+        mix = Path(d) / "mix.wav"
+        write_wav(mix, y)
+        return mix
+
+    def _structure(self, n_bars, downbeats, beats):
+        return {"bpm": 120.0, "meter": "2/4", "beat_offset_sec": 0.0, "beats": beats, "downbeats": downbeats,
+                "sections": [{"id": "intro", "name": "Intro", "label": "intro", "bars": 4, "start_sec": 0.0, "end_sec": 4.0},
+                             {"id": "verse", "name": "Verse", "label": "verse", "bars": n_bars - 4, "start_sec": 4.0,
+                              "end_sec": float(n_bars)}]}
+
+    def test_drumless_intro_bars_each_get_their_chord(self):
+        from workers.deconstruct import chords
+        # the tracker found downbeats and beats only once the drums came in at 4.0 s
+        st = self._structure(8, [4.0, 5.0, 6.0, 7.0], [4.0 + 0.5 * i for i in range(8)])
+        with tempfile.TemporaryDirectory() as d:
+            out = chords.run(self._long_track(d, 8), st, None, 8.0)
+        bars = out["chords_by_bar"]
+        self.assertEqual([(b["start_sec"], b["end_sec"]) for b in bars][:4], [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0), (3.0, 4.0)])
+        self.assertEqual([b["chord"] for b in bars], ["C", "G", "Am", "F"] * 2)
+        self.assertEqual(out["sections"][0]["chords"], ["C", "G", "Am", "F"])
+
+    def test_drumless_breakdown_bars_each_get_their_chord(self):
+        from workers.deconstruct import chords
+        down = [0.0, 1.0, 6.0, 7.0]                                  # nothing detected from 2.0 to 6.0
+        beats = [0.0, 0.5, 1.0, 1.5, 6.0, 6.5, 7.0, 7.5]
+        with tempfile.TemporaryDirectory() as d:
+            out = chords.run(self._long_track(d, 8), self._structure(8, down, beats), None, 8.0)
+        self.assertEqual([b["chord"] for b in out["chords_by_bar"]], ["C", "G", "Am", "F"] * 2)
 
     def test_full_mix_without_stems(self):
         from workers.deconstruct import chords
