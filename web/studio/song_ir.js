@@ -1381,12 +1381,14 @@ export class VibeHistory {
   }
 
   hasRender(id) {
+    return this.allCommits().some((c) => (c.renders || []).some((r) => r.id === id));
+  }
+  allCommits() {
+    const out = [];
     for (const b of Object.values(this.s.branches)) {
-      for (const c of Object.values(b.commits || {})) {
-        if ((c.renders || []).some((r) => r.id === id)) return true;
-      }
+      for (const c of Object.values(b?.commits || {})) out.push(c);
     }
-    return false;
+    return out;
   }
 
   addRender(v, render, branch = this.branch) {

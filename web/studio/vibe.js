@@ -3308,7 +3308,7 @@ export function createVibe(hooks) {
   new ResizeObserver(() => { drawClips(); drawPlayhead(engine.pos); }).observe(lanes);
 
   // Resume following renders still in flight from an earlier visit.
-  for (const c of Object.values(history.s.commits)) for (const r of c.renders || []) {
+  for (const c of history.allCommits()) for (const r of c.renders || []) {
     if (!["complete", "failed", "stopped"].includes(r.status)) setTimeout(() => followRender(r.id), 0);
   }
 
@@ -3426,7 +3426,7 @@ export function createVibe(hooks) {
       composeScoreLayer: (p) => composeScoreLayer(p),
       renderToStems: (p) => renderToStems(p),
       jamToStems: (p) => jamToStems(p),
-      checkout(v) { if (!history.commitOf(v)) throw new Error(`No version ${v}`); const c = history.commitOf(v); checkout(c.branch in history.s.branches ? c.branch : history.branch, v); return `Opened ${v}`; },
+      checkout(v) { if (!history.commitOf(v)) throw new Error(`No version ${v}`); const c = history.commitOf(v); checkout(history.branches.includes(c.branch) ? c.branch : history.branch, v); return `Opened ${v}`; },
       async render() { if (isStandalone(caps)) throw new Error("Connect a local audio engine to render"); if (!ir.layers.some((l) => !isStem(l) && !isDrums(l) && l.notes.length)) throw new Error("Nothing to render yet"); return caps.stems ? renderToStems() : (await renderTrack(), "Render started"); },
       // run: true starts the Studio job at once when the fields are complete; otherwise the form opens filled in.
       async addAudioLayer(p) {
