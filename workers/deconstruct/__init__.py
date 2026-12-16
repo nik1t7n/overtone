@@ -26,8 +26,6 @@ STEM_NAMES = ("vocals", "drums", "bass", "guitar", "piano", "other")
 OUT_SR = 48000
 WORK_SR = 44100
 OPUS_LEVEL = float(os.environ.get("STEMS_OPUS_LEVEL", "0.83"))
-EM_DASH = "\u2014"
-EN_DASH = "\u2013"
 
 
 class StageError(RuntimeError):
@@ -109,8 +107,13 @@ def free_torch_memory():
         pass
 
 
+# Unicode hyphens/dashes (U+2010..U+2015, U+2212) -> ASCII "-", and non-breaking spaces (U+00A0, U+202F) -> " ",
+# so model text and file names never carry a dash the repo bans or odd whitespace.
+_DASHES = str.maketrans({**{chr(c): "-" for c in (*range(0x2010, 0x2016), 0x2212)}, "\u00a0": " ", "\u202f": " "})
+
+
 def clean_text(s):
-    return str(s).replace(EM_DASH, "-").replace(EN_DASH, "-")
+    return str(s).translate(_DASHES)
 
 
 def db(v):

@@ -7,6 +7,7 @@ answer comes from the audio. Measured facts from the earlier stages (BPM, key, s
 Strict policy: a failure raises StageError("listener", ...). With OVERTONE_DECONSTRUCT_ALLOW_FALLBACK=1 the
 stage instead writes a factual "descriptor" analysis from the measured facts and an explicit fallback record.
 """
+import ast
 import json
 import re
 import time
@@ -15,23 +16,38 @@ from . import (StageError, allow_fallback as env_allow_fallback, clean_text, env
                free_torch_memory, log, models_dir, pick_device)
 
 HF_ID = "nvidia/music-flamingo-2601-hf"
-MAX_NEW_TOKENS = 700
+MAX_NEW_TOKENS = 1200
 TEXT_KEYS = ("summary", "why_it_hits", "instrumentation", "arrangement_arc", "production_secrets", "genre")
 ALL_KEYS = TEXT_KEYS[:-1] + ("mood_tags", "genre")
+
+# Natural headings audio-LLMs (especially Music Flamingo) often emit natively alongside our schema labels.
+_HEADER_ALIASES = (
+    ("summary", ("summary", "overview", "musical portrait")),
+    ("why_it_hits", ("why it hits", "emotional impact", "vocal characteristics", "vocals", "lyrical themes", "lyrics",
+                     "theoretical grounding", "harmonic analysis", "harmony")),
+    ("instrumentation", ("instrumentation & production", "instrumentation and production", "instrumentation",
+                         "instruments", "timbre & instrumentation")),
+    ("arrangement_arc", ("arrangement arc", "song structure & dynamics", "song structure and dynamics",
+                         "structure & dynamics", "structure and dynamics", "song structure", "arrangement", "dynamics")),
+    ("production_secrets", ("production secrets", "production & mix", "production and mix", "production", "mixing",
+                            "mix & production", "sound design")),
+    ("mood_tags", ("mood tags", "moods", "mood", "vibe")),
+    ("genre", ("genre", "style", "genres")),
+)
 
 PROMPT = """Listen to this whole recording carefully and analyze it as an experienced producer and arranger.
 Judge only from what you hear in the audio.
 {facts}
-Answer with one JSON object and nothing else, using exactly these keys:
-"summary": a 2-3 sentence musical portrait of the track.
-"why_it_hits": the concrete musical mechanics that make it move a listener: contrasts, harmonic tension and
-release, how voice and instruments interact, space, dynamics.
-"instrumentation": the instruments and timbres you hear, their effects (chorus, reverb, delay, distortion) and
-which register each one occupies.
-"arrangement_arc": how energy, density and texture change from the intro to the end.
-"production_secrets": mix space, stereo width, transitions, ear candy, drops and builds.
-"mood_tags": a list of 3 to 6 short lowercase mood words.
-"genre": a concise genre name."""
+Answer in plain text with exactly these seven sections, each starting on its own line with its label:
+Summary: a 2-3 sentence musical portrait of the track.
+Why it hits: the concrete musical mechanics that move a listener: contrasts, harmonic tension and release, how
+voice and instruments interact, space, dynamics.
+Instrumentation: the instruments and timbres you hear, their effects (chorus, reverb, delay, distortion) and which
+register each one occupies.
+Arrangement arc: how energy, density and texture change from the intro to the end.
+Production secrets: mix space, stereo width, transitions, ear candy, drops and builds.
+Genre: a concise genre name.
+Mood tags: 3 to 6 short lowercase mood words, separated by commas."""
 
 
 def build_prompt(facts=None):
@@ -65,37 +81,78 @@ def _tags(v):
     return tags[:6]
 
 
-def parse_analysis(text):
-    """Model text -> analysis dict. Accepts a JSON object anywhere in the text (fenced or not), else 'key: value'
-    sections named by the schema keys. Never raises; missing fields come back empty."""
-    text = clean_text(text or "")
-    data = None
+def _brace_objects(text):
+    """Every balanced {...} block in the text, outermost first."""
     start = text.find("{")
-    while start != -1 and data is None:
+    while start != -1:
         depth = 0
         for i in range(start, len(text)):
-            if text[i] == "{":
-                depth += 1
-            elif text[i] == "}":
-                depth -= 1
-                if depth == 0:
-                    try:
-                        data = json.loads(text[start:i + 1])
-                    except ValueError:
-                        pass
-                    break
-        if data is None:
-            start = text.find("{", start + 1)
-    if not isinstance(data, dict):
-        data = {}
-        names = "|".join(k.replace("_", "[ _]") for k in ALL_KEYS)
-        pat = re.compile(rf"^[\s#*\-\"]*({names})[\"*\s]*[:=]\s*", re.I | re.M)
-        marks = list(pat.finditer(text))
-        for m, nxt in zip(marks, marks[1:] + [None]):
-            key = m.group(1).lower().replace(" ", "_")
-            data[key] = text[m.end(): nxt.start() if nxt else len(text)].strip().strip(",\"")
-        if not marks and text.strip():
-            data["summary"] = text.strip()
+            depth += {"{": 1, "}": -1}.get(text[i], 0)
+            if depth == 0:
+                yield text[start:i + 1]
+                break
+        start = text.find("{", start + 1)
+
+
+def _dict_from_text(text):
+    """A JSON object, or a Python dict literal (single quotes, which audio LLMs often write), read safely."""
+    for block in _brace_objects(text):
+        for load in (json.loads, ast.literal_eval):  # literal_eval only builds literals, it never runs code
+            try:
+                data = load(block)
+            except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+                continue
+            if isinstance(data, dict):
+                return data
+    return None
+
+
+def _labeled_sections(text):
+    """'Label: value' sections named by the schema keys or natural audio-LLM headings, in any order; values may span
+    lines (markdown bold/headings ok). A leading paragraph before the first heading becomes 'summary'."""
+    alias_to_key = {}
+    patterns = []
+    for key, labels in _HEADER_ALIASES:
+        for lbl in labels:
+            alias_to_key[re.sub(r"\s+", " ", lbl.lower())] = key
+            patterns.append(re.escape(lbl).replace(r"\ ", r"[ _]+"))
+    # Longest patterns first so "Instrumentation & production" beats "Instrumentation".
+    patterns.sort(key=len, reverse=True)
+    pat = re.compile(rf"^[\s#*\-\"']*({'|'.join(patterns)})[\"'*\s]*[:=][\s*]*", re.I | re.M)
+    marks = list(pat.finditer(text))
+    if not marks:
+        return {}
+    data = {}
+    lead = text[:marks[0].start()].strip()
+    if lead:
+        data["summary"] = lead
+    for m, nxt in zip(marks, marks[1:] + [None]):
+        raw_lbl = re.sub(r"[ _]+", " ", m.group(1).strip().lower())
+        key = alias_to_key.get(raw_lbl)
+        if not key:
+            continue
+        val = text[m.end(): nxt.start() if nxt else len(text)].strip().strip(",\"'*").strip()
+        if not val:
+            continue
+        if key in data and key not in ("genre", "mood_tags"):
+            # Preserve multiple natural sub-sections (e.g. Vocal characteristics + Lyrical themes -> why_it_hits).
+            heading = m.group(1).strip()
+            prefix = f"{heading}: " if raw_lbl != key.replace("_", " ") else ""
+            data[key] = f"{data[key]}\n{prefix}{val}"
+        else:
+            data[key] = val
+    return data
+
+
+def parse_analysis(text):
+    """Model text -> analysis dict. Reads labeled sections (what the prompt asks for), a JSON object or a Python
+    dict literal, whichever carries the most fields. Never raises; missing fields come back empty."""
+    text = clean_text(text or "")
+    candidates = [d for d in (_dict_from_text(text), _labeled_sections(text)) if d]  # a tie keeps the dict
+    data = max(candidates, key=lambda d: sum(1 for k in ALL_KEYS if d.get(k) or d.get(k.replace("_", " "))),
+               default={})
+    if not data and text.strip():
+        data = {"summary": text.strip()}
     norm = {str(k).strip().lower().replace(" ", "_"): v for k, v in data.items()}
     out = {k: _as_text(norm.get(k)) for k in TEXT_KEYS}
     out["mood_tags"] = _tags(norm.get("mood_tags") or norm.get("moods"))
@@ -161,6 +218,9 @@ def _generate(wav_path, device, facts):
         inputs = inputs.to(device)
         if device != "cpu" and "input_features" in inputs:
             inputs["input_features"] = inputs["input_features"].to(dtype)
+        gen_cfg = getattr(model, "generation_config", None)
+        if gen_cfg is not None:  # a stored max_length (1200) counts the audio tokens too and would clip the answer
+            gen_cfg.max_length = None
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False)
         text = processor.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]

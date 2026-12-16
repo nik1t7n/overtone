@@ -256,6 +256,119 @@ class ListenerParseTest(unittest.TestCase):
         self.assertEqual(a["mood_tags"], ["tender", "nocturnal"])
 
 
+class MusicFlamingoOutputTest(unittest.TestCase):
+    """Output shapes Music Flamingo 8B really produced on a full song (labeled prose, Python dict literals)."""
+
+    def test_labeled_prose_with_quotes_apostrophes_and_unicode_dashes(self):
+        text = (
+            "Summary: A melancholic Russian rock ballad from the late 90s " + "\u2014" + " the singer's voice is up front.\n"
+            "**Why it hits:** The verse holds back; the chorus opens up when he sings 'ee glaza' over a lifted chord.\n"
+            "Instrumentation: Clean chorus guitar (mid register),\nround bass, brushed drums, a long reverb tail.\n"
+            "Arrangement arc: Sparse intro, fuller verse, a guitar solo, a quiet outro.\n"
+            "Production secrets: Wide stereo guitars, dry centred vocal, tape" + "\u2011" + "style delay throws.\n"
+            "Genre: Russian rock" + "\u2013" + "ballad\n"
+            "Mood tags: melancholic, nostalgic, Tender, warm\n")
+        a = listener.parse_analysis(text)
+        self.assertEqual(a["summary"], "A melancholic Russian rock ballad from the late 90s - the singer's voice is up front.")
+        self.assertEqual(a["why_it_hits"], "The verse holds back; the chorus opens up when he sings 'ee glaza' over a lifted chord.")
+        self.assertEqual(a["instrumentation"], "Clean chorus guitar (mid register),\nround bass, brushed drums, a long reverb tail.")
+        self.assertEqual(a["production_secrets"], "Wide stereo guitars, dry centred vocal, tape-style delay throws.")
+        self.assertEqual(a["genre"], "Russian rock-ballad")
+        self.assertEqual(a["mood_tags"], ["melancholic", "nostalgic", "tender", "warm"])
+
+    def test_python_single_quoted_dict_literal(self):
+        text = ("Here is the analysis:\n{'summary': \"A ballad that doesn't rush.\", 'why_it_hits': 'Space between lines.', "
+                "'instrumentation': ['clean guitar', 'bass'], 'arrangement_arc': 'Builds to a solo.', "
+                "'production_secrets': 'Wide guitars.', 'mood_tags': ['Melancholic', 'warm'], 'genre': 'russian rock'}")
+        a = listener.parse_analysis(text)
+        self.assertEqual(a["summary"], "A ballad that doesn't rush.")
+        self.assertEqual(a["instrumentation"], "clean guitar; bass")
+        self.assertEqual(a["mood_tags"], ["melancholic", "warm"])
+        self.assertEqual(a["genre"], "russian rock")
+
+    def test_prompt_asks_for_labeled_sections(self):
+        prompt = listener.build_prompt({"bpm": 76.2, "key": "E minor"})
+        for label in ("Summary:", "Why it hits:", "Instrumentation:", "Arrangement arc:", "Production secrets:",
+                      "Genre:", "Mood tags:"):
+            self.assertIn("\n" + label, prompt)
+        self.assertNotIn("JSON", prompt)
+        self.assertIn("76 BPM", prompt)
+
+    def test_clean_text_maps_every_unicode_dash(self):
+        from workers.deconstruct import clean_text
+        dashes = "".join(chr(c) for c in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212))
+        self.assertEqual(clean_text("a" + dashes + "b"), "a-------b")
+
+    def test_generate_clears_stored_max_length_and_allows_900_new_tokens(self):
+        import contextlib
+        import types
+        seen = {}
+
+        class Batch(dict):
+            def to(self, device):
+                return self
+
+        class Ids:
+            shape = (1, 5000)
+
+        class Out:
+            def __getitem__(self, idx):
+                return "new-tokens"
+
+        class Processor:
+            @staticmethod
+            def from_pretrained(src):
+                return Processor()
+
+            def apply_chat_template(self, conv, **kw):
+                return Batch(input_ids=Ids())
+
+            def batch_decode(self, out, skip_special_tokens=True):
+                return ["Summary: fine."]
+
+        class Model:
+            def __init__(self):
+                self.generation_config = types.SimpleNamespace(max_length=1200)
+
+            @classmethod
+            def from_pretrained(cls, src, **kw):
+                return cls()
+
+            def to(self, device):
+                return self
+
+            def eval(self):
+                return self
+
+            def generate(self, **kw):
+                seen.update(max_length=self.generation_config.max_length, max_new_tokens=kw["max_new_tokens"])
+                return Out()
+        fake_torch = types.SimpleNamespace(float32="f32", bfloat16="bf16", no_grad=contextlib.nullcontext)
+        fake_tf = types.SimpleNamespace(AutoProcessor=Processor, MusicFlamingoForConditionalGeneration=Model)
+        with mock.patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_tf}), \
+                mock.patch.object(listener, "_model_source", return_value="music-flamingo"), \
+                mock.patch.object(listener, "free_torch_memory"):
+            text, _ = listener._generate("mix.wav", "cpu", None)
+        self.assertEqual(text, "Summary: fine.")
+        self.assertEqual(seen, {"max_length": None, "max_new_tokens": listener.MAX_NEW_TOKENS})
+
+    def test_native_music_flamingo_headings_parse_into_schema(self):
+        from workers.deconstruct import listener
+        raw = (
+            "A melancholic rock ballad rooted in B minor.\n"
+            "Instrumentation & production: Warm piano, clean bass, lush strings with wide reverb.\n"
+            "Vocal characteristics: Deep baritone voice with hall tail.\n"
+            "Lyrical themes: Bittersweet longing and farewells.\n"
+            "Song structure & dynamics: Quiet intro rising to wide final chorus.\n"
+        )
+        out = listener.parse_analysis(raw)
+        self.assertIn("melancholic rock ballad", out["summary"])
+        self.assertIn("Warm piano", out["instrumentation"])
+        self.assertIn("Deep baritone", out["why_it_hits"])
+        self.assertIn("Bittersweet longing", out["why_it_hits"])
+        self.assertIn("Quiet intro", out["arrangement_arc"])
+
+
 class GridFillTest(unittest.TestCase):
     def test_late_first_downbeat_gets_bars_back_in_phase(self):
         from workers.deconstruct import chords
