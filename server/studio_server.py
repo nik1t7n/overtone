@@ -19,6 +19,8 @@
 
 Configuration is environment only (a .env in the repo root is loaded first); see .env.example.
 """
+import base64
+import binascii
 import collections
 import http.client
 import http.server
@@ -37,22 +39,26 @@ import time
 import urllib.parse
 
 try:
-    from . import claude_voice, critic, envfile, llm, prompt, references, skills
+    from . import claude_voice, critic, earshot_ears, envfile, llm, prompt, references, skills, taste
 except ImportError:  # run as a script: python3 server/studio_server.py
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import claude_voice
     import critic
+    import earshot_ears
     import envfile
     import llm
     import prompt
     import references
     import skills
+    import taste
 
 MAX_PCM_CACHE_BYTES = 128 * 1024 * 1024
 MAX_ASSET_CACHE_BYTES = 256 * 1024 * 1024  # covers, examples, scores and Demucs stems (~1.7 MB each)
 UPSTREAM_TIMEOUT_S = 300
 STREAM_BODY_ABOVE = 1024 * 1024  # request bodies past this go to the backend as they arrive, never held whole
 DECONSTRUCT_MAX_UPLOAD_BYTES = 80 * 1024 * 1024  # matches the sidecar: a full lossless WAV track
+LISTEN_MAX_BYTES = 40 * 1024 * 1024  # a rendered mix for Listen & Improve: ~3.5 min of 48 kHz stereo 16-bit WAV
+TASTE_MAX_BODY_BYTES = 64 * 1024
 IMMUTABLE = "public, max-age=31536000, immutable"
 DOWN_RETRY_S = 10  # after a failed connect, answer standalone for this long before trying the backend again
 UI_PREFIXES = ("/studio/", "/fonts/")
@@ -192,15 +198,22 @@ EXPORT_FORMATS = {
 MAX_EXPORT_BYTES = 160 * 1024 * 1024
 
 
+BROWSER_EXPORT_FORMATS = ["wav", "mid", "abc", "stems_zip", "loop_wav", "als"]  # built in the browser, no ffmpeg
+
+
 def export_info():
     has_ffmpeg = shutil.which("ffmpeg") is not None
-    return {"ffmpeg": has_ffmpeg, "formats": ["wav", "mp3", "m4a", "flac", "mp4"] if has_ffmpeg else ["wav"]}
+    transcoded = list(EXPORT_FORMATS) if has_ffmpeg else []
+    return {"ffmpeg": has_ffmpeg, "formats": BROWSER_EXPORT_FORMATS[:1] + transcoded + BROWSER_EXPORT_FORMATS[1:]}
 
 
 def capabilities(settings):
     """What the studio can do right now; standalone when no backend answers."""
     local = {"llm": llm.provider_info(), "soundfont": soundfont_info(), "export": export_info(),
-             "voice": claude_voice.voice_info()}
+             "voice": claude_voice.voice_info(),
+             "ears": {"acoustic": True, "earshotCli": bool(earshot_ears.detect_earshot_cli()),
+                      "sidecarListen": settings.upstream_kind == "sidecar"},
+             "deconstructLite": True}
     up = settings.upstream
     if up is None:
         return {**STANDALONE_CAPABILITIES, **local, "mode": "standalone"}
@@ -593,6 +606,12 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
             if self.command == "POST" and path == "/api/references/save":
                 self._save_reference()
                 return
+            if self.command == "POST" and path == "/api/vibe/listen":
+                self._vibe_listen()
+                return
+            if path == "/api/taste" or path.startswith("/api/taste/"):
+                self._handle_taste(path)
+                return
             if path.startswith("/api/voice/"):
                 self._handle_voice(path)
                 return
@@ -650,6 +669,81 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": f"could not write the breakdown: {e}"})
             return
         self._send_json(200, {"ok": True, **out})
+
+    # ------------------------------------------------------------ Acoustic ears
+    def _vibe_listen(self):
+        """Listen & Improve: raw WAV body (?prompt=...) or JSON {"wavBase64", "prompt"} -> acoustic report."""
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > LISTEN_MAX_BYTES * 4 // 3 + 4096:  # base64 JSON is a third larger than the WAV it carries
+            self.close_connection = True
+            self._send_json(413, {"ok": False, "error": f"audio is over {LISTEN_MAX_BYTES // (1024 * 1024)} MB"})
+            return
+        body = self._drain_body()
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        query = urllib.parse.parse_qs(self.path.partition("?")[2])
+        prompt_text = (query.get("prompt") or [""])[0]
+        try:
+            if ctype == "application/json":
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("send a JSON object")
+                b64 = req.get("wavBase64")
+                if not isinstance(b64, str) or not b64:
+                    raise ValueError("wavBase64 is required")
+                if "," in b64[:64]:  # a data: URL
+                    b64 = b64.split(",", 1)[1]
+                wav = base64.b64decode(b64, validate=False)
+                prompt_text = str(req.get("prompt") or prompt_text)
+            else:
+                wav = body
+            if not wav:
+                raise ValueError("no audio in the request body")
+            if len(wav) > LISTEN_MAX_BYTES:
+                self._send_json(413, {"ok": False, "error": f"audio is over {LISTEN_MAX_BYTES // (1024 * 1024)} MB"})
+                return
+            up = self.settings.upstream
+            sidecar_url = None
+            if self.settings.upstream_kind == "sidecar" and up and not up.is_down():
+                sidecar_url = f"{'https' if up.https else 'http'}://{up.netloc}"
+            result = earshot_ears.listen_audio(wav, prompt=prompt_text[:500], sidecar_url=sidecar_url)
+        except (ValueError, binascii.Error) as e:
+            self._send_json(400, {"ok": False, "error": f"bad audio: {e}"})
+            return
+        self._send_json(200, {"ok": True, **result})
+
+    # ------------------------------------------------------------ Taste memory
+    def _handle_taste(self, path):
+        try:
+            if path == "/api/taste" and self.command in ("GET", "HEAD"):
+                self._send_json(200, {"ok": True, "taste": taste.load_taste()})
+                return
+            if self.command != "POST" or path not in ("/api/taste/signal", "/api/taste/pin", "/api/taste/reset"):
+                self._drain_body()
+                self._send_json(404 if self.command == "POST" else 405, {"ok": False, "error": "unknown taste route"})
+                return
+            if int(self.headers.get("Content-Length") or 0) > TASTE_MAX_BODY_BYTES:
+                self.close_connection = True
+                self._send_json(413, {"ok": False, "error": "taste request is too large"})
+                return
+            req = json.loads(self._drain_body() or b"{}")
+            if not isinstance(req, dict):
+                raise ValueError("send a JSON object")
+            if path == "/api/taste/signal":
+                updated = taste.record_signal(req.get("action"), req.get("meta") or {})
+            elif path == "/api/taste/pin":
+                if req.get("unpin"):
+                    updated = taste.unpin_reference_role(req.get("role"))
+                else:
+                    updated = taste.pin_reference_role(req.get("role"), req.get("ref"))
+            else:
+                updated = taste.reset_taste()
+        except ValueError as e:
+            self._send_json(400, {"ok": False, "error": str(e)})
+            return
+        except OSError as e:
+            self._send_json(500, {"ok": False, "error": f"could not write taste memory: {e}"})
+            return
+        self._send_json(200, {"ok": True, "taste": updated})
 
     def _standalone(self):
         up = self.settings.upstream
@@ -847,8 +941,14 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
         active = skills.select_skills(last, song, users[:-1])
         refs = references.select_breakdowns(last, song, [m.get("content") for m in users[:-1]])
         review = critic.critique_song_ir(song) if isinstance(song, dict) and song.get("layers") else None
+        focus = prompt.normalize_focus(req.get("focus"))
+        listen_report = req.get("listenReport")
+        if not (prompt.ears_text(listen_report)):
+            listen_report = None
+        taste_text = taste.format_taste_block(taste.load_taste())
         user_prompt = prompt.build_prompt(messages, song, req.get("catalog"), req.get("context"),
-                                          skills=active, critic=review, references=refs)
+                                          skills=active, critic=review, references=refs,
+                                          taste_text=taste_text, focus=focus, listen_report=listen_report)
         prep_ms = round((time.perf_counter() - t_prep) * 1000, 1)
         info = llm.provider_info()
 
@@ -873,6 +973,19 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
             for rf in refs:
                 self._sse("trace", {"step": f"Reference: {rf['title']}", "kind": "reference", "name": rf["name"],
                                     "title": rf["title"]})
+            if focus:
+                layer = focus.get("layerName") or focus.get("layerId")
+                section = focus.get("sectionName") or focus.get("sectionId")
+                where = " / ".join(x for x in (layer, section) if x)
+                self._sse("trace", {"step": f"Focus: {where}", "kind": "focus", "layer": layer, "section": section})
+            if taste_text:
+                self._sse("trace", {"step": "Applied Producer taste memory", "kind": "taste"})
+            if listen_report:
+                tier = listen_report.get("tier") if isinstance(listen_report, dict) else None
+                acoustic = listen_report.get("acoustic") if isinstance(listen_report, dict) else None
+                flags = list(acoustic.get("flags") or []) if isinstance(acoustic, dict) else []
+                self._sse("trace", {"step": f"Ears: {tier or 'report'} · {', '.join(flags) if flags else 'no flags'}",
+                                    "kind": "ears", "tier": tier, "flags": flags})
             if review is not None:
                 self._sse("trace", {"step": f"Critic: {review['summary']}", "kind": "critic", "score": review["score"],
                                     "ok": review["ok"], "issues": [i["kind"] for i in review["issues"]]})

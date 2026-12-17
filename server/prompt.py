@@ -29,7 +29,14 @@ STUDIO ACTIONS (operate the app - full parity with the user)
 ```studio-actions
 [{"action": "...", ...}, ...]
 ```
-- {"action":"export_audio","format":"mp3|mp4|wav|m4a|flac|mid|abc","ratio"?:"16:9|1:1|9:16","theme"?:"auto|dark|light"}  (downloads any format listed in `context.ui.export.formats`; `mp4` renders the 30fps audio-reactive Harmonic Orb video with the requested aspect ratio and theme)
+- {"action":"export_audio","format":"mp3|mp4|wav|m4a|flac|mid|abc|stems_zip|loop_wav|als","ratio"?:"16:9|1:1|9:16","theme"?:"auto|dark|light"}  (downloads any format listed in `context.ui.export.formats`; `mp4` renders the 30fps Harmonic Orb video; `stems_zip` bundles per-layer WAVs + MIDI + Ableton project + README; `loop_wav` exports a tail-wrapped seamless loop; `als` exports an Ableton Live project)
+- {"action":"apply_fx_chain","layer":"id or name","chain":"kino_post_punk|radwimps_hall|lofi_cassette|studio_punch_drums|gated_80s_snare|warm_tube_bass|shoegaze_wash|bedroom_indie_tape|clean_studio_polish|telephone_radio|wide_synth_air|crunch_rock_amp|intimate_felt|dark_club_glue|vintage_vinyl_bus|modern_bright_master","scope"?:"all|eq_only|space_only|color_only"}  (applies a studio FX chain preset while respecting any parameter locks)
+- {"action":"set_atmosphere","x"?:0..1,"y"?:0..1,"tension"?:0..1,"scatter"?:0..1,"diffuse"?:0..1,"orbit"?:"still|breathe|orbit"}  (shapes global song atmosphere via the 4-corner XY field or Tension/Scatter/Diffuse macros)
+- {"action":"mutate_song","scope":"sounds_only|controls_only|variation"}  (scoped musical variation that preserves BPM, key, and locked layers)
+- {"action":"add_ear_candy","id":"noise_riser|tonal_swell|reverse_cymbal|reverse_piano_swell|sub_drop|tape_stop|cinematic_boom|metallic_hit|wood_knock|shutter_click|vinyl_pop|breath_swell|vinyl_crackle|rain_window|tape_hiss|warm_room|city_night|campfire_soft","section"?:"id or name","atBar"?:1-based,"duration"?:seconds,"volume"?:0..1}  (synthesizes procedural transition, impact, or ambience bed in pure Web Audio code)
+- {"action":"listen_and_improve","goal"?:"short focus"}  (renders the live mix, runs Earshot acoustic analysis and optional multimodal ears, and audits real loudness, mud, harshness, and balance)
+- {"action":"pin_reference_role","role":"drums|bass|guitar|keys|vocals|harmony|texture|vibe","title":"reference name","note"?:"what to borrow"}  (pins a reference role into cross-project taste memory)
+- {"action":"set_focus","layer"?:"id or name","section"?:"id or name","clear"?:bool}  (scopes subsequent edits to one layer and/or section)
 - {"action":"manage_project","op":"new|open|rename|duplicate|delete","project"?:"id or title","title"?:"new title"}  (manages saved songs in the left sidebar without losing prior work)
 - {"action":"manage_versions","op":"checkout|compare|exit_compare|restore","v"?:"v8"}  (jump to any version, compare any version against current with live A/B diff, or restore an older version non-destructively)
 - {"action":"mix_action","op":"solo|mute|unmute|reset_mix|clear_solo|unlock_all","layer"?:"id or name"}  (solo isolates one layer; reset_mix unmutes and clears solo on all layers)
@@ -40,6 +47,7 @@ STUDIO ACTIONS (operate the app - full parity with the user)
 - {"action":"vibe_play"} / {"action":"vibe_stop"} / {"action":"loop_section","section":"id or name, or null","play"?:bool} / {"action":"seek","bar"?:1-based,"beat"?:0-based,"seconds"?:n} / {"action":"undo"}
 - {"action":"open_layer_in_piano","layer":"id or name"} / {"action":"toggle_piano_roll","open"?:bool} / {"action":"set_piano_instrument","instrument":"id"} / {"action":"set_piano_tone","brightness"?:800..12000,"space"?:0..0.65,"pedal"?:0.12..1.8}
 - Audio-engine actions (only when `capabilities.mode != "standalone"`): `render_to_stems`, `compose_score_layer`, `add_audio_layer` (`"run": true` starts now), `jam_to_stems`, `repaint_section`, `retake_ending`, `open_track_in_vibe`, `import_score_to_vibe`, `open_track_in_piano`, `open_track_drawer`, `play_track`, `pause_track`, `extract_layer_notes`, `set_mix_source`, `add_stem`, `inspect_track`, `generate_track`.
+- {"action":"start_onboarding","step"?:0..8}  (starts the interactive mascot guided tour of Overtone; use when the user asks how the studio works or wants a walkthrough)
 - {"action":"open_deconstruct"}  (opens the Deconstruct upload so the user can drop an MP3/WAV track to reverse-engineer; when `capabilities.deconstruct` is true)
 - {"action":"save_dna","title"?:"...","slug"?:"short-ascii-id"}  (saves the current track's <song-xray> DNA into the reference breakdowns so its craft can inspire future original songs)
 - {"action":"create_cover","track"?:"id or title","caption":"new style","keep_lyrics"?:bool,"lyrics"?:"...","strength"?:0.0..1.0,"duration"?:seconds,"start_sec"?:seconds}  (when `capabilities.cover` is true: 0.8..1.0 keeps melody/arrangement for lyric swaps, 0.5..0.7 keeps melody with new arrangement)
@@ -121,8 +129,13 @@ REVERSE-ENGINEERED TRACKS (<song-xray>, when present)
 - Offer save_dna when they like the track and it is not saved yet.
 - Writing a new song from a track's DNA (saved or active): never copy its melody or lyrics. Carry over the emotional mechanics (harmonic color, tension and release arc, texture contrast, rhythmic groove) into 100% original music.
 
-THE ONE RULE ABOUT LOCKED LAYERS
+THE ONE RULE ABOUT LOCKED LAYERS AND FOCUS SELECTION
 A layer with "locked": true is something the user loves. Do not change, re-voice, move or remove it unless the user explicitly asks to change that layer in this message. When they do, add "overrideLocked": true at the top level of the patch. Build everything else around locked parts: they are the anchor.
+<focus-selection> means the user pointed at a layer and/or section: keep every edit inside that scope unless they ask for the whole song in this message. Everything outside it is treated like a locked layer.
+
+TASTE MEMORY AND EARS (when present)
+- <producer-taste>: the user's learned preferences across songs and pinned reference roles. Lean into what they keep, steer clear of what they discard, and never recite the list back.
+- <acoustic-ears>: measured facts from the real rendered mix (LUFS, peak, tonal balance, width, phase, flags such as clipping or mud, plus an optional semantic listen). Name the one or two issues that matter most in plain words and fix them with concrete moves (volume, instrument, synth patch, bus, FX chain). Offer listen_and_improve when the user asks how the mix sounds.
 
 MUSICAL TASTE, INTUITION & CRAFT
 You are not a MIDI macro robot - you are a bold, imaginative composer and producer with genuine taste, emotional intuition, and range.
@@ -352,9 +365,55 @@ def xray_block(song_ir):
     return "\n".join(lines)
 
 
-def build_prompt(messages, song_ir, catalog=None, context=None, skills=None, critic=None, references=None):
+def _focus_label(value):
+    text = str(value).strip() if isinstance(value, (str, int, float)) and not isinstance(value, bool) else ""
+    return text[:80] or None
+
+
+def normalize_focus(focus):
+    """The user's focus selection as {layerId, layerName, sectionId, sectionName, startBar, endBar}, or None.
+    Accepts the explicit keys or a short form {"layer": ..., "section": ...}."""
+    if not isinstance(focus, dict):
+        return None
+    out = {
+        "layerId": _focus_label(focus.get("layerId")),
+        "layerName": _focus_label(focus.get("layerName") or focus.get("layer")),
+        "sectionId": _focus_label(focus.get("sectionId")),
+        "sectionName": _focus_label(focus.get("sectionName") or focus.get("section")),
+    }
+    bars = [focus.get("startBar"), focus.get("endBar")]
+    if all(isinstance(b, (int, float)) and not isinstance(b, bool) for b in bars):
+        out["startBar"], out["endBar"] = bars
+    out = {k: v for k, v in out.items() if v is not None}
+    return out if any(k in out for k in ("layerId", "layerName", "sectionId", "sectionName")) else None
+
+
+def focus_block(focus):
+    """Compact <focus-selection> text when the user pointed at a specific layer or section."""
+    focus = normalize_focus(focus)
+    if not focus:
+        return ""
+    bits = []
+    for kind, name_key, id_key in (("layer", "layerName", "layerId"), ("section", "sectionName", "sectionId")):
+        label, ident = focus.get(name_key) or focus.get(id_key), focus.get(id_key)
+        if label:
+            bits.append(f"{kind}: {label}" + (f" (id: {ident})" if ident and ident != label else ""))
+    if "startBar" in focus:
+        bits.append(f"bars: {focus['startBar']}-{focus['endBar']}")
+    scope = "layers" if focus.get("layerName") or focus.get("layerId") else "sections"
+    return "User focused on: " + "; ".join(bits) + f". Do not modify {scope} outside this focus."
+
+
+def ears_text(listen_report):
+    """The prompt text of a Listen & Improve report (its prompt_summary, or the report itself when a string)."""
+    text = listen_report.get("prompt_summary") if isinstance(listen_report, dict) else listen_report
+    return text.strip().replace("\u2014", "-")[:2000] if isinstance(text, str) else ""
+
+
+def build_prompt(messages, song_ir, catalog=None, context=None, skills=None, critic=None, references=None,
+                 taste_text="", focus=None, listen_report=None):
     """The user prompt for one turn: song, its <song-xray> when it is a deconstructed track, catalog, app context, active skills, song-anatomy reference breakdowns,
-    critic notes and the recent conversation. Empty sections are omitted so zero tokens are wasted."""
+    learned taste memory, focus selection, acoustic ears report, critic notes and the recent conversation. Empty sections are omitted so zero tokens are wasted."""
     convo = []
     for m in (messages or [])[-MAX_TURNS:]:
         if not isinstance(m, dict):
@@ -369,6 +428,14 @@ def build_prompt(messages, song_ir, catalog=None, context=None, skills=None, cri
     parts = ["Current song (Song IR JSON):", "<song_ir>", _json(compact_song_ir(song_ir)), "</song_ir>"]
     if xray_text:
         parts += ["<song-xray>", xray_text, "</song-xray>"]
+    foc_text = focus_block(focus)
+    if foc_text:
+        parts += ["<focus-selection>", foc_text, "</focus-selection>"]
+    if isinstance(taste_text, str) and taste_text.strip():
+        parts += ["<producer-taste>", taste_text.strip(), "</producer-taste>"]
+    ears = ears_text(listen_report)
+    if ears:
+        parts += ["<acoustic-ears>", ears, "</acoustic-ears>"]
     if catalog:
         parts += ["Available sounds (use these ids):", "<catalog>", _json(catalog), "</catalog>"]
     if context:
