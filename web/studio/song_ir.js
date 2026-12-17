@@ -156,6 +156,43 @@ export function cleanSynthPatch(raw) {
   return Object.keys(out).length ? out : null;
 }
 
+// Per-parameter locks the user set in the plugin rack: { [paramKey]: true }. Only true flags are kept.
+function cleanParamLocks(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(raw).slice(0, 64)) if (v === true && k) out[str(k).slice(0, 32)] = true;
+  return Object.keys(out).length ? out : null;
+}
+
+// A procedural ear candy design rendered onto a layer: which design, its seed and where it sits.
+function cleanEarCandy(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = str(raw.id).trim().slice(0, 32);
+  if (!id) return null;
+  return {
+    id, seed: Math.round(num(raw.seed, 1)), atBeat: clamp(num(raw.atBeat, 0), 0, 100000),
+    durationSec: clamp(num(raw.durationSec, 2), 0.05, 60), seamless: Boolean(raw.seamless),
+  };
+}
+
+// The song-wide Atmosphere pad: XY position, the three macros it drives (all 0..1) and an optional orbit.
+const ORBIT_MODES = ["still", "breathe", "orbit", "drift"];
+function cleanAtmosphere(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const u = (v, d) => +clamp(num(v, d), 0, 1).toFixed(4);
+  const out = { x: u(raw.x, 0.5), y: u(raw.y, 0.5), tension: u(raw.tension, 0.5), scatter: u(raw.scatter, 0.5), diffuse: u(raw.diffuse, 0.5) };
+  const o = raw.orbit;
+  if (typeof o === "string" && ORBIT_MODES.includes(o)) out.orbit = o;
+  else if (o && typeof o === "object" && ORBIT_MODES.includes(o.mode)) out.orbit = { mode: o.mode, speed: +clamp(num(o.speed, 0.25), 0, 4).toFixed(3) };
+  return out;
+}
+
+// paramLocks and earCandy on a layer, only when they hold something.
+function optionalExtras(l) {
+  const locks = cleanParamLocks(l.paramLocks), candy = cleanEarCandy(l.earCandy);
+  return { ...(locks ? { paramLocks: locks } : {}), ...(candy ? { earCandy: candy } : {}) };
+}
+
 function cleanLayer(raw, index = 0) {
   const l = raw && typeof raw === "object" ? raw : {};
   const drums = isDrumLayer(l);
@@ -174,6 +211,7 @@ function cleanLayer(raw, index = 0) {
       peakDb: num(l.peakDb, null), rmsDb: num(l.rmsDb, null), notes: [], drumHits: [],
       kind, offsetSec: clamp(num(l.offsetSec, 0), 0, 3600), jobId: str(l.jobId).slice(0, 64), flacUrl: str(l.flacUrl).slice(0, 200), region,
       fx: normalizeFx(l.fx),
+      ...optionalExtras(l),
     };
   }
   return {
@@ -193,6 +231,7 @@ function cleanLayer(raw, index = 0) {
     notes: drums ? [] : (Array.isArray(l.notes) ? l.notes.map(cleanNote).filter(Boolean) : []),
     drumHits: drums ? (Array.isArray(l.drumHits) ? l.drumHits.map(cleanHit).filter(Boolean) : []) : [],
     ...optionalSound(l, drums),
+    ...optionalExtras(l),
   };
 }
 
@@ -243,6 +282,7 @@ export function normalize(raw) {
     ids.add(c.id); layers.push(c);
   }
   const xray = cleanXray(ir.xray);
+  const atmosphere = cleanAtmosphere(ir.atmosphere);
   return {
     id: str(ir.id) || `song-${Date.now().toString(36)}`,
     title: str(ir.title, "Untitled Vibe").slice(0, 80) || "Untitled Vibe",
@@ -257,6 +297,7 @@ export function normalize(raw) {
     mixSource: ["draft", "stem"].includes(ir.mixSource) ? ir.mixSource : "all",
     bus: normalizeBus(ir.bus),
     ...(xray ? { xray } : {}),
+    ...(atmosphere ? { atmosphere } : {}),
   };
 }
 
@@ -511,6 +552,13 @@ const STYLE_KIT = { jrock: "rock", post_punk: "rock", stadium_90s: "rock", lofi:
 const LAYER_FX_KEYS = ["pan", "reverb", "drive", "chorus", "delay", "tone", "sustain", "eqLow", "eqMid", "eqHigh", "punch", "comp", "lofi", "width", "reverbType"];
 const PIECE_KEYS = ["kit", ...Object.keys(PIECE_NUM), "muted", "solo", "customSampleId"];
 const titleCase = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+// Focus Selection: ops that edit a layer, and ops that work on a time span. With a focused layer the first are kept
+// inside it; a span op that names no span takes the focused section.
+const FOCUS_LAYER_OPS = new Set(["upsert_layer", "patch_section", "set_instrument", "remove_layer", "set_layer_fx", "set_drum_piece", "set_synth_patch",
+  "apply_chord_progression", "generate_bassline", "generate_drum_groove", "clear_section", "copy_section", "transpose", "scale_time", "shift_notes",
+  "adjust_velocity", "quantize", "apply_groove", "duplicate_layer", "split_layer_by_pitch"]);
+const FOCUS_SPAN_OPS = new Set(["transpose", "scale_time", "shift_notes", "adjust_velocity", "quantize", "apply_groove", "apply_chord_progression", "generate_bassline", "generate_drum_groove"]);
+const isAllRef = (v) => v == null || v === "" || str(v).toLowerCase() === "all";
 
 // Apply a song-patch. Returns { ir, applied, skipped, badges, message }. The input IR is not mutated.
 export function applyPatch(input, patch) {
@@ -558,9 +606,34 @@ export function applyPatch(input, patch) {
     ir.layers.push(layer);
     return layer;
   };
+  // The Focus Selection boundary (patch._focus): an op aimed at another layer is skipped, one aimed at "all" or at no
+  // layer is narrowed to the focused one. overrideFocus lifts the boundary; without _focus nothing changes.
+  const focus = p._focus && typeof p._focus === "object" && p.overrideFocus !== true ? p._focus : null;
+  const focusLayer = focus && !isAllRef(focus.layerId) ? slug(focus.layerId) : "";
+  const focusSection = focus && focus.sectionId != null && focus.sectionId !== "" ? str(focus.sectionId) : "";
+  const withinFocus = (op) => {
+    if (!focusLayer || !FOCUS_LAYER_OPS.has(op.op)) return op;
+    let ref, scoped = op;
+    if (op.op === "upsert_layer") {
+      const raw = op.layer && typeof op.layer === "object" ? op.layer : op;
+      ref = slug(raw.id) || slug(raw.name);
+      if (!ref) { skipped.push({ op: op.op, reason: "outside focus selection" }); return null; }
+    } else {
+      ref = op.layerId ?? (typeof op.layer === "string" ? op.layer : undefined);
+      if (isAllRef(ref)) { scoped = { ...op, layerId: focusLayer }; ref = focusLayer; }
+    }
+    if (slug(ref) !== focusLayer) { skipped.push({ op: op.op, layerId: str(ref), reason: "outside focus selection" }); return null; }
+    const hasSpan = (op.sectionId != null && op.sectionId !== "") || op.startBar != null || op.endBar != null;
+    if (focusSection && !hasSpan && (FOCUS_SPAN_OPS.has(op.op) || op.op === "patch_section" || op.op === "clear_section") && findSection(ir, focusSection)) {
+      scoped = { ...scoped, sectionId: focusSection };
+    }
+    return scoped;
+  };
 
-  for (const op of ops) {
-    if (!op || typeof op !== "object") continue;
+  for (const raw of ops) {
+    if (!raw || typeof raw !== "object") continue;
+    const op = withinFocus(raw);
+    if (!op) continue;
     try {
       switch (op.op) {
         case "set_meta": {
@@ -870,7 +943,7 @@ export function applyPatch(input, patch) {
           if (op.scaleVelocity === true && e !== old) {
             // Gentle: +30 energy is about +15% velocity, so dynamics move without flattening into 127.
             const f = 1 + (e - old) / 200;
-            for (const l of targets({ op: op.op })) {
+            for (const l of targets({ op: op.op, layerId: focusLayer && find(focusLayer) && !isStem(find(focusLayer)) ? focusLayer : undefined })) {
               if (isDrumLayer(l)) l.drumHits = l.drumHits.map((h) => (hitIn(h, sec) ? { ...h, vel: clamp(Math.round(h.vel * f), 1, 127) } : h));
               else l.notes = l.notes.map((n) => (noteIn(n, sec) ? { ...n, vel: clamp(Math.round(n.vel * f), 1, 127) } : n));
             }

@@ -4,6 +4,7 @@
 // live edits only touch the control being moved.
 import * as dspMod from "./dsp.js";
 import { INSTRUMENT_MAP } from "./sound.js";
+import { FX_CHAINS, FX_CATEGORIES, applyFxChain, randomizeLockedFx, isParamLocked, toggleParamLock } from "./fx_chains.js";
 
 const FX_FALLBACK = { drive: 0, chorus: 0, delay: 0, reverb: 0, sustain: 0.5, tone: 0.5, pan: 0, eqLow: 0, eqMid: 0, eqHigh: 0, punch: 0, comp: 0, lofi: 0, width: 1, reverbType: "hall" };
 const RACK_KEYS = ["eqLow", "eqMid", "eqHigh", "punch", "comp", "lofi", "width", "reverbType"];
@@ -49,8 +50,8 @@ const hzFmt = (v) => (v >= 1000 ? `${(v / 1000).toFixed(v >= 10000 ? 0 : 1)}k` :
 
 // One slider row. ui values are integers between min and max; get/set convert to the stored value.
 // center: a value the fill grows from (EQ, pan, punch); log: an exponential map for frequency and time.
-function slider({ label, min, max, value, fmt, center = null, log = null, onInput, onCommit, tip }) {
-  const row = el("label", `prk-row${center != null ? " ctr" : ""}`);
+function slider({ label, min, max, value, fmt, center = null, log = null, onInput, onCommit, tip, locked = false, onToggleLock = null }) {
+  const row = el("label", `prk-row${center != null ? " ctr" : ""}${locked ? " is-locked" : ""}`);
   if (tip) row.dataset.tip = tip;
   const inp = el("input"); inp.type = "range";
   const toUi = log ? (v) => Math.round((Math.log(v / log[0]) / Math.log(log[1] / log[0])) * 1000) : (v) => v;
@@ -69,7 +70,19 @@ function slider({ label, min, max, value, fmt, center = null, log = null, onInpu
   inp.oninput = () => { const v = fromUi(Number(inp.value)); show(v); onInput(v); };
   inp.onchange = () => onCommit?.(fromUi(Number(inp.value)));
   if (center != null) inp.ondblclick = () => { show(center); onInput(center); onCommit?.(center); };
-  row.append(el("span", "", label), inp, out);
+  const lbl = el("span", "", label);
+  row.append(lbl, inp, out);
+  if (onToggleLock) {
+    const lb = btn("prk-lock", "", (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const next = onToggleLock();
+      row.classList.toggle("is-locked", Boolean(next));
+      lb.setAttribute("aria-pressed", String(Boolean(next)));
+    }, "Lock parameter against presets & randomize");
+    lb.setAttribute("aria-pressed", String(Boolean(locked)));
+    lb.innerHTML = '<svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+    row.append(lb);
+  }
   row.set = show;
   return row;
 }
@@ -88,12 +101,32 @@ function pills(options, value, onPick, cls = "") {
 }
 const group = (title, ...kids) => { const s = el("section", "prk-group"); s.append(el("div", "prk-group-head", title), ...kids); return s; };
 
-export function buildPluginRackTabs({ layer, fx, synth = null, onFxChange, onSynthChange, onAudition, onResetFx, onTabChange } = {}) {
+export function buildPluginRackTabs({ layer, fx, synth = null, onFxChange, onSynthChange, onAudition, onResetFx, onTabChange, onParamLocksChange } = {}) {
   const root = el("div", "prk");
   let live = { ...readFx(layer?.fx), ...(fx || {}) };
+  let paramLocks = { ...(layer?.paramLocks || {}) };
   const name = layer?.name || "Layer";
   const fxInput = (k) => (v) => { live = { ...live, [k]: v }; onFxChange?.(live, { commit: false }); };
   const fxCommit = (k, label) => () => onFxChange?.(live, { commit: true, label: `${name} ${label}` });
+  const lockProps = (k) => ({
+    locked: isParamLocked({ paramLocks }, k),
+    onToggleLock: () => {
+      paramLocks = toggleParamLock({ paramLocks }, k).paramLocks || {};
+      onParamLocksChange?.(paramLocks);
+      return Boolean(paramLocks[k]);
+    },
+  });
+  const sliderRefs = new Map();
+  const trackSlider = (k, row) => { sliderRefs.set(k, row); return row; };
+  const syncSliders = () => {
+    for (const [k, row] of sliderRefs) {
+      const v = live[k];
+      if (v == null) continue;
+      if (["eqLow", "eqMid", "eqHigh"].includes(k)) row.set(Math.round(v * 10));
+      else row.set(Math.round(v * 100));
+    }
+    revType?.set?.(live.reverbType || "hall");
+  };
 
   const showSynth = isSynthLayer(layer);
   const tabs = [["tone", "Tone"], ["rack", "FX Rack"], ...(showSynth ? [["synth", "Synth"]] : [])];
@@ -119,20 +152,61 @@ export function buildPluginRackTabs({ layer, fx, synth = null, onFxChange, onSyn
     ["sustain", "Ring", pct], ["tone", "Tone", pct],
   ];
   for (const [k, label, fmt] of toneDefs) {
-    tone.append(slider({ label, min: 0, max: 100, value: Math.round(live[k] * 100), fmt: (u) => fmt(u / 100), onInput: (u) => fxInput(k)(u / 100), onCommit: fxCommit(k, label.toLowerCase()) }));
+    tone.append(trackSlider(k, slider({ label, min: 0, max: 100, value: Math.round(live[k] * 100), fmt: (u) => fmt(u / 100), onInput: (u) => fxInput(k)(u / 100), onCommit: fxCommit(k, label.toLowerCase()), ...lockProps(k) })));
   }
-  tone.append(slider({ label: "Pan", min: -100, max: 100, value: Math.round(live.pan * 100), center: 0, fmt: (u) => panFmt(u / 100), onInput: (u) => fxInput("pan")(u / 100), onCommit: fxCommit("pan", "pan") }));
+  tone.append(trackSlider("pan", slider({ label: "Pan", min: -100, max: 100, value: Math.round(live.pan * 100), center: 0, fmt: (u) => panFmt(u / 100), onInput: (u) => fxInput("pan")(u / 100), onCommit: fxCommit("pan", "pan"), ...lockProps("pan") })));
   panels.tone = tone;
 
-  // ---------- FX Rack: insert modules
+  // ---------- FX Rack: 1-click Chains (partial scopes + param locks) + insert modules
   const rack = el("div", "prk-panel prk-rack");
-  const eq = ["eqLow", "eqMid", "eqHigh"].map((k, i) => slider({
+  let chainScope = "all";
+  const chainBar = el("div", "prk-chain-bar");
+  const chainSel = el("select", "prk-select prk-chain-sel");
+  chainSel.setAttribute("aria-label", "FX Chain preset");
+  chainSel.append(new Option("FX Chain preset...", ""));
+  for (const cat of FX_CATEGORIES) {
+    const list = FX_CHAINS.filter((c) => c.category === cat);
+    if (!list.length) continue;
+    const og = document.createElement("optgroup");
+    og.label = cat.charAt(0).toUpperCase() + cat.slice(1);
+    for (const c of list) og.append(new Option(c.name, c.id));
+    chainSel.append(og);
+  }
+  chainSel.onchange = () => {
+    const cid = chainSel.value;
+    if (!cid) return;
+    const res = applyFxChain({ fx: live, paramLocks }, cid, { scope: chainScope });
+    if (res?.fx) {
+      live = { ...readFx(res.fx) };
+      syncSliders();
+      onFxChange?.(live, { commit: true, label: `${name} ${res.chain?.name || cid}` });
+    }
+    chainSel.value = "";
+  };
+  const randBtn = btn("prk-rand", "Shuffle", () => {
+    const seed = (Date.now() ^ Math.floor(Math.random() * 1e6)) >>> 0;
+    const res = randomizeLockedFx({ fx: live, paramLocks }, seed, { scope: chainScope });
+    if (res?.fx) {
+      live = { ...readFx(res.fx) };
+      syncSliders();
+      onFxChange?.(live, { commit: true, label: `${name} randomized FX` });
+    }
+  }, "Randomize unlocked FX parameters");
+  chainBar.append(chainSel, randBtn);
+  const scopePills = pills([
+    ["all", "All", "Apply full chain"],
+    ["eq_only", "EQ", "Only EQ & Tone"],
+    ["space_only", "Space", "Only Reverb, Echo, Chorus & Width"],
+    ["color_only", "Color", "Only Drive, Punch, OTT & Lo-Fi"],
+  ], chainScope, (v) => { chainScope = v; }, "prk-scope");
+
+  const eq = ["eqLow", "eqMid", "eqHigh"].map((k, i) => trackSlider(k, slider({
     label: ["Low", "Mid", "High"][i], min: -120, max: 120, value: Math.round(live[k] * 10), center: 0, fmt: (u) => db(u / 10),
-    onInput: (u) => fxInput(k)(u / 10), onCommit: fxCommit(k, `EQ ${["low", "mid", "high"][i]}`),
-  }));
+    onInput: (u) => fxInput(k)(u / 10), onCommit: fxCommit(k, `EQ ${["low", "mid", "high"][i]}`), ...lockProps(k),
+  })));
   const dyn = [
-    slider({ label: "Punch", min: -100, max: 100, value: Math.round(live.punch * 100), center: 0, fmt: (u) => signedPct(u / 100), onInput: (u) => fxInput("punch")(u / 100), onCommit: fxCommit("punch", "punch"), tip: "Transient shaper" }),
-    slider({ label: "OTT", min: 0, max: 100, value: Math.round(live.comp * 100), fmt: (u) => pct(u / 100), onInput: (u) => fxInput("comp")(u / 100), onCommit: fxCommit("comp", "crunch"), tip: "Multiband crunch compressor" }),
+    trackSlider("punch", slider({ label: "Punch", min: -100, max: 100, value: Math.round(live.punch * 100), center: 0, fmt: (u) => signedPct(u / 100), onInput: (u) => fxInput("punch")(u / 100), onCommit: fxCommit("punch", "punch"), tip: "Transient shaper", ...lockProps("punch") })),
+    trackSlider("comp", slider({ label: "OTT", min: 0, max: 100, value: Math.round(live.comp * 100), fmt: (u) => pct(u / 100), onInput: (u) => fxInput("comp")(u / 100), onCommit: fxCommit("comp", "crunch"), tip: "Multiband crunch compressor", ...lockProps("comp") })),
   ];
   const revType = pills([["hall", "Hall"], ["room", "Room"], ["plate", "Plate"], ["gated", "Gated"]], live.reverbType || "hall", (v) => {
     live = { ...live, reverbType: v };
@@ -140,10 +214,10 @@ export function buildPluginRackTabs({ layer, fx, synth = null, onFxChange, onSyn
   }, "prk-rev");
   const space = [
     revType,
-    slider({ label: "Lo-Fi", min: 0, max: 100, value: Math.round(live.lofi * 100), fmt: (u) => pct(u / 100), onInput: (u) => fxInput("lofi")(u / 100), onCommit: fxCommit("lofi", "lo-fi"), tip: "Vinyl and bit crunch" }),
-    slider({ label: "Width", min: 0, max: 200, value: Math.round(live.width * 100), center: 100, fmt: (u) => (u === 0 ? "Mono" : pct(u / 100)), onInput: (u) => fxInput("width")(u / 100), onCommit: fxCommit("width", "width") }),
+    trackSlider("lofi", slider({ label: "Lo-Fi", min: 0, max: 100, value: Math.round(live.lofi * 100), fmt: (u) => pct(u / 100), onInput: (u) => fxInput("lofi")(u / 100), onCommit: fxCommit("lofi", "lo-fi"), tip: "Vinyl and bit crunch", ...lockProps("lofi") })),
+    trackSlider("width", slider({ label: "Width", min: 0, max: 200, value: Math.round(live.width * 100), center: 100, fmt: (u) => (u === 0 ? "Mono" : pct(u / 100)), onInput: (u) => fxInput("width")(u / 100), onCommit: fxCommit("width", "width"), ...lockProps("width") })),
   ];
-  rack.append(group("EQ", ...eq), group("Dynamics", ...dyn), group("Space", ...space));
+  rack.append(group("Chain", chainBar, scopePills), group("EQ", ...eq), group("Dynamics", ...dyn), group("Space", ...space));
   panels.rack = rack;
 
   // ---------- Synth: filled when the tab opens (the module may still be loading)

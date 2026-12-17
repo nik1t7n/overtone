@@ -21,6 +21,11 @@ import { KEY_NAMES } from "./presets.js";
 import { STARTERS, buildStarter } from "./starters.js";
 import { encodeHarmonicOrbVideo, VIDEO_RATIOS } from "./video.js";
 import { createDeconstructController } from "./deconstruct_ui.js";
+import { encodeWav16, makeSeamlessLoopPcm, exportAbletonAlsBytes, exportStemsZip } from "./export_pro.js";
+import { FX_CHAIN_MAP, applyFxChain as applyChainToLayer, createSpectrumAnalyzer } from "./fx_chains.js";
+import { EAR_CANDY_CATALOG, EAR_CANDY_MAP, EAR_CANDY_GROUPS, renderEarCandyPcm, renderEarCandyAudioBuffer, sliceAudioTransients } from "./ear_candy.js";
+import { ATMOSPHERE_CORNERS, xyToAtmosphere, computeAtmosphereDsp, stepOrbit, buildContextPreviewNotes, mutateSongScoped } from "./atmosphere.js";
+import { parseKey } from "./theory.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -278,7 +283,7 @@ export function createVibe(hooks) {
   const freshIds = new Set();     // newly landed layer ids that animate in once
   let exporting = false;
   let loopId = null;
-  const engine = new MixEngine((beat) => drawPlayhead(beat));
+  const engine = new MixEngine((beat) => { drawPlayhead(beat); if (!analyser && engine.playing) ensureAnalyser(); });
   engine.setSong(ir);
   // A/B: while comparing, `ir` is the version before this one and `ab.head` the real song. Playback never stops;
   // any edit returns to the head first, so nothing is ever written on top of the old version.
@@ -286,6 +291,10 @@ export function createVibe(hooks) {
   let energyLive = null;  // { id, energy } while an Energy Curve handle is dragged
   let busLive = null;     // the master bus while a DSP slider is dragged
   let dec = null;         // Deconstruct controller (drop a track, get stems + MIDI + X-Ray as a new project)
+  // Focus Selection: the layer and/or section the Producer is scoped to ({ layerId, layerName, sectionId, sectionName }).
+  let focus = null;
+  let atmoLive = null;    // the master bus while the Atmosphere pad is dragged or orbiting
+  let analyser = null, spectrum = null; // passive master-bus tap for the live spectrum strip
 
   const root = document.querySelector('.view[data-view="vibe"]');
   const lanes = $("vb-lanes"), ruler = $("vb-ruler"), playhead = $("vb-playhead");
@@ -300,6 +309,7 @@ export function createVibe(hooks) {
     engine.setSong(ir);
     sound.setBus(ir.bus);
     if (loopId && !sectionSpans(ir).some((x) => x.id === loopId)) loopId = null;
+    pruneFocus();
     applyLoop();
     if (!quiet) render();
     if (commit) hooks.syncUrl();
@@ -362,9 +372,10 @@ export function createVibe(hooks) {
 
   // ---------- render
   function render() {
-    if (!busLive) sound.setBus(ir.bus);
+    if (!busLive && !atmoLive) sound.setBus(ir.bus);
     renderTransport(); renderRuler(); renderLanes(); renderVibe(); renderAb(); renderDsp(); drawPlayhead(engine.pos);
     syncDrumRack();
+    syncOrbit();
   }
 
   function renderTransport() {
@@ -957,6 +968,7 @@ export function createVibe(hooks) {
     $("vv-stage").hidden = empty;
     $("vv-strip").hidden = empty;
     $("vv-empty").hidden = !empty;
+    if ($("vv-lab")) $("vv-lab").hidden = empty;
     if (empty) renderStarterCards($("vv-empty"));
     else { renderWave(); renderTiles(); }
   }
@@ -1082,15 +1094,17 @@ export function createVibe(hooks) {
     const spans = sectionSpans(ir), L = timelineBeats(ir) || 1;
     spans.forEach((s, i) => {
       const e = secEnergy(s);
-      const b = btn(`vv-sec${i === cur ? " on" : ""}`, "");
+      const b = btn(`vv-sec${i === cur ? " on" : ""}${focus?.sectionId === s.id ? " is-focused" : ""}`, "");
+      b.dataset.secId = s.id;
       const pct = ((s.end - s.start) / L) * 100;
       b.style.width = `${pct}%`;
-      b.dataset.ftip = `${s.name} · ${s.bars} ${s.bars === 1 ? "bar" : "bars"} · Energy ${e}`;
+      b.dataset.ftip = `${s.name} · ${s.bars} ${s.bars === 1 ? "bar" : "bars"} · Energy ${e} · Shift-click to focus`;
       b.setAttribute("aria-label", `${s.name}, ${s.bars} bars, energy ${e}`);
       const inner = el("span", "vv-sec-inner");
       inner.append(el("span", "vv-sec-name", s.name), el("span", "vv-sec-e", String(e)), el("span", "vv-sec-dot"));
       b.append(inner);
-      b.onclick = () => {
+      b.onclick = (ev) => {
+        if (ev.altKey || ev.shiftKey) { toggleSectionFocus(s.id); return; }
         engine.seek(s.start);
         if (!engine.playing) { engine.play(s.start); renderTransport(); }
         drawPlayhead(s.start);
@@ -1208,7 +1222,7 @@ export function createVibe(hooks) {
       const value = energyLive?.energy;
       energyLive = null;
       if (value == null || value === d.from) { renderWave(); return; }
-      applyAssistantPatch({ ops: [{ op: "set_section_energy", sectionId: d.id, energy: value, scaleVelocity: true }], message: `${d.name} energy ${value}` });
+      applyAssistantPatch({ ops: [{ op: "set_section_energy", sectionId: d.id, energy: value, scaleVelocity: true }], message: `${d.name} energy ${value}`, overrideFocus: true });
     };
     svg.addEventListener("pointerup", end);
     svg.addEventListener("pointercancel", end);
@@ -1324,6 +1338,7 @@ export function createVibe(hooks) {
 
         const id = l.id;
         sw.onclick = (e) => { e.stopPropagation(); editLayer(id, (y) => { y.muted = !y.muted; if (y.muted && y.solo) y.solo = false; }); };
+        nameWrap.onclick = (e) => { e.stopPropagation(); toggleLayerFocus(id); };
         nameWrap.ondblclick = () => {
           const x = ir.layers.find((y) => y.id === id); if (!x) return;
           if (isDrums(x)) openDrumRack(id);
@@ -1375,6 +1390,7 @@ export function createVibe(hooks) {
       row.classList.toggle("solo", Boolean(l.solo));
       row.classList.toggle("locked", Boolean(l.locked));
       row.classList.toggle("has-fx", customFx);
+      row.classList.toggle("is-focused", focus?.layerId === l.id);
 
       const sw = row.querySelector(".ch-sw");
       sw.classList.toggle("on", !l.muted);
@@ -1386,7 +1402,7 @@ export function createVibe(hooks) {
       const nameEl = row.querySelector(".ch-name-text");
       nameEl.textContent = label;
       const numHint = i < 9 ? ` · key ${i + 1}` : "";
-      nameWrap.dataset.ftip = `${label}${numHint}`;
+      nameWrap.dataset.ftip = focus?.layerId === l.id ? `Producer is focused on ${label} · click to release` : `${label}${numHint} · click to focus Producer`;
 
       const soundBtn = row.querySelector(".ch-sound");
       const soundText = stem ? "Audio Stem" : (layerLabel(l) || label);
@@ -1651,7 +1667,7 @@ export function createVibe(hooks) {
         const kitWrap = el("div", "fx-inst-wrap");
         const kitSel = el("select", "fx-inst"); kitSel.setAttribute("aria-label", `${l.name} kit`);
         for (const k of DRUM_KITS) { const o = new Option(k.label, k.id); if (k.id === l.drumKit) o.selected = true; kitSel.append(o); }
-        kitSel.onchange = () => { const k = DRUM_KIT_MAP[kitSel.value]; previewKit(kitSel.value); editLayer(layerId, (x) => { x.drumKit = kitSel.value; }, `Switch ${l.name} to ${k?.label || kitSel.value}`); };
+        kitSel.onchange = () => { const k = DRUM_KIT_MAP[kitSel.value]; editLayer(layerId, (x) => { x.drumKit = kitSel.value; }, `Switch ${l.name} to ${k?.label || kitSel.value}`); previewInstrumentInContext("drums", { layerId, drumKit: kitSel.value }); };
         kitWrap.append(kitSel);
         kitWrap.insertAdjacentHTML("beforeend", ICON.updown);
         const open = btn("prk-open-rack", "Open Drum Rack", () => { try { pop.hidePopover(); } catch {} openDrumRack(layerId); });
@@ -1678,8 +1694,8 @@ export function createVibe(hooks) {
       }
       sel.onchange = () => {
         const nextInst = sel.value;
-        sound.previewInstrument(nextInst);
         editLayer(layerId, (x) => { x.instrument = nextInst; }, `Switch ${l.name} to ${INSTRUMENT_MAP[nextInst]?.label || nextInst}`);
+        previewInstrumentInContext(nextInst, { layerId });
         renderPop();
       };
       instWrap.append(sel);
@@ -1705,6 +1721,14 @@ export function createVibe(hooks) {
           if (setInstrument) { renderPop(); auditionSynth(layerId, patch); }
         },
         onAudition: (patch) => auditionSynth(layerId, patch),
+        // Locks are a working-state preference: saved with the song, no version of their own.
+        onParamLocksChange: (locks) => {
+          leaveAb();
+          const cur = ir.layers.find((x) => x.id === layerId);
+          if (!cur) return;
+          cur.paramLocks = { ...(locks || {}) };
+          setWorking(ir, { quiet: true });
+        },
         onTabChange: (tab) => { pop.classList.toggle("is-wide", tab !== "tone"); if (pop.matches(":popover-open")) requestAnimationFrame(place); },
       });
       pop.append(head, instWrap, tabs);
@@ -2279,7 +2303,7 @@ export function createVibe(hooks) {
     engine.setSong(ir);
   }
 
-  function ensureLoaded() { loadStems(ir.layers.filter(isStem).map((l) => l.stemUrl)); }
+  function ensureLoaded() { reviveEarCandy(); loadStems(ir.layers.filter(isStem).map((l) => l.stemUrl)); }
 
   // ---------- master export (parallel O(T) chunked renderer + SF2 + cached buffer + WAV/MP3/M4A/FLAC/MP4)
   const DUCK_PAD_IDS = new Set(["juno", "strings", "choir", "synthbrass"]);
@@ -2290,26 +2314,29 @@ export function createVibe(hooks) {
   let renderedMixCache = null; // { key, buffer, wav }
   let exportLabel = "";
 
-  const renderCacheKey = (lead, tail) => {
+  const renderCacheKey = (lead, tail, only = null, range = null) => {
     const sf = sound.soundFontStatus?.() || {};
-    return `${mixSignature()}|${JSON.stringify(ir.bus || {})}|${sf.ready ? sf.name || "sf" : "synth"}|${lead}|${tail}`;
+    return `${mixSignature()}|${JSON.stringify(ir.bus || {})}|${sf.ready ? sf.name || "sf" : "synth"}|${lead}|${tail}|${only || ""}|${range ? `${range.start}-${range.end}` : ""}`;
   };
 
-  async function renderMix({ lead = 0.05, tail = 2.5, onProgress = null } = {}) {
+  // only: render one layer alone (a stem for the bundle); range: { start, end } in beats, rendered from beat 0.
+  async function renderMix({ lead = 0.05, tail = 2.5, onProgress = null, only = null, range = null } = {}) {
     await sound.preload().catch(() => {});
-    const key = renderCacheKey(lead, tail);
+    const key = renderCacheKey(lead, tail, only, range);
     if (renderedMixCache?.key === key && renderedMixCache.buffer) {
       onProgress?.(1);
       return renderedMixCache.buffer;
     }
-    const spb = 60 / ir.bpm, L = timelineBeats(ir);
+    const spb = 60 / ir.bpm;
+    const r0 = range ? Math.max(0, range.start) : 0;
+    const L = range ? Math.max(0.25, Math.min(timelineBeats(ir), range.end) - r0) : timelineBeats(ir);
     const totalSec = Math.max(0.5, L * spb + lead + tail);
     const totalFrames = Math.ceil(totalSec * SR);
     engine.setSong(ir);
 
     const noteEvs = [], drumEvs = [], stemLayers = [];
     for (const l of ir.layers) {
-      if (!engine.audible(l)) continue;
+      if (!engine.audible(l) || (only && l.id !== only)) continue;
       if (isStem(l)) {
         const st = loadedStem(l.stemUrl);
         if (st) stemLayers.push({ layer: l, buffer: st.buffer });
@@ -2317,16 +2344,17 @@ export function createVibe(hooks) {
       }
       const track = engine.events.find((e) => e.id === l.id);
       if (!track) continue;
+      const inRange = (ev) => ev.beat >= r0 && ev.beat - r0 < L;
       if (isDrums(l)) {
         for (const ev of track.list) {
-          if (ev.beat < L && pieceAudible(l, ev.drum)) drumEvs.push({ t: lead + ev.beat * spb, layerId: l.id, kit: l.drumKit, vol: l.volume, drum: ev.drum, vel: ev.vel, opts: drumOpts(l, ev, spb / 4), kits: layerKits(l) });
+          if (inRange(ev) && pieceAudible(l, ev.drum)) drumEvs.push({ t: lead + (ev.beat - r0) * spb, layerId: l.id, kit: l.drumKit, vol: l.volume, drum: ev.drum, vel: ev.vel, opts: drumOpts(l, ev, spb / 4), kits: layerKits(l) });
         }
       } else {
         const duck = isDuckInstrument(l.instrument);
         for (const ev of track.list) {
-          if (ev.beat < L) {
+          if (inRange(ev)) {
             noteEvs.push({
-              t: lead + ev.beat * spb,
+              t: lead + (ev.beat - r0) * spb,
               dur: Math.max(0.05, ev.dur * spb * 0.98),
               pitch: ev.pitch,
               vel: ev.vel / 127,
@@ -2347,7 +2375,7 @@ export function createVibe(hooks) {
 
     // Mix studio stems directly into mainL/R with zero graph overhead.
     for (const { layer, buffer } of stemLayers) {
-      const offIdx = Math.round((lead + (layer.offsetSec || 0)) * SR);
+      const offIdx = Math.round((lead + (layer.offsetSec || 0) - r0 * spb) * SR);
       const bL = buffer.getChannelData(0), bR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : bL;
       const startI = Math.max(0, -offIdx), endI = Math.min(buffer.length, totalFrames - offIdx);
       const gain = layer.volume;
@@ -2729,14 +2757,20 @@ export function createVibe(hooks) {
       );
     }
     item("Master WAV", "48 kHz 16-bit lossless", "WAV", () => exportAudio("wav"), audioOk);
+    const later = (fn) => () => { fn().catch((e) => hooks.toast(`Export failed: ${e.message || e}`)); };
+    item("Seamless Loop", "WAV · tail-wrapped", "LOOP", later(exportSeamlessLoop), audioOk);
     if (hasFfmpeg) {
       item("Apple M4A", "AAC 256 kbps", "M4A", () => exportAudio("m4a"), audioOk);
       item("FLAC Lossless", "Studio compressed", "FLAC", () => exportAudio("flac"), audioOk);
     }
-    if (hasDraft()) {
+    if (hasDraft() || audioOk) {
       group("Notes & DAW");
-      item("Multitrack MIDI", "FL Studio, Logic, Ableton", "MID", exportMidi, true);
-      item("Sheet Score", "ABC notation", "ABC", exportAbc, ir.layers.some((l) => !isStem(l) && !isDrums(l) && l.notes.length));
+      item("Stems Bundle", "WAVs + MIDI + ALS", "ZIP", later(exportStemsBundle), audioOk);
+      if (hasDraft()) {
+        item("Ableton Live", "Tracks, notes & locators", "ALS", later(exportAbletonAls), true);
+        item("Multitrack MIDI", "FL Studio, Logic, Ableton", "MID", exportMidi, true);
+        item("Sheet Score", "ABC notation", "ABC", exportAbc, ir.layers.some((l) => !isStem(l) && !isDrums(l) && l.notes.length));
+      }
     }
     menu.append(scroll);
     if (sub) menu.append(sub);
@@ -2753,6 +2787,682 @@ export function createVibe(hooks) {
     menu.style.left = `${Math.max(12, Math.min(r.right - menu.offsetWidth, innerWidth - menu.offsetWidth - 12))}px`;
     menu.style.top = `${r.bottom + 6}px`;
   }
+
+  // ---------- v0.5 Export Pro: master WAV for the Producer's ears, stems bundle, seamless loop, Ableton Live set
+  const fileSlug = () => String(ir.title || "vibe").toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "vibe";
+  const bufToPcm = (buf) => {
+    const left = buf.getChannelData(0);
+    return { left, right: buf.numberOfChannels > 1 ? buf.getChannelData(1) : left, sampleRate: buf.sampleRate };
+  };
+  function setExportStatus(txt) {
+    exportLabel = txt;
+    const b = $("vb-export");
+    if (b && b.firstChild?.nodeType === 3) b.firstChild.textContent = txt;
+  }
+  async function withExport(label, fn) {
+    if (exporting) throw new Error("An export is already running");
+    exporting = true; exportLabel = label; renderActions();
+    try { return await fn(setExportStatus); } finally { exporting = false; exportLabel = ""; renderActions(); }
+  }
+
+  // The current mix as 16-bit WAV bytes; maxSeconds renders only the opening span, so a listen pass stays fast.
+  async function renderMasterWav({ maxSeconds = 0 } = {}) {
+    if (!canWav()) throw new Error("Nothing audible to listen to yet");
+    const total = timelineBeats(ir);
+    const capBeats = maxSeconds > 0 ? (maxSeconds * ir.bpm) / 60 : 0;
+    const range = capBeats > 0 && capBeats < total ? { start: 0, end: capBeats } : null;
+    const buf = await renderMix({ lead: 0, tail: range ? 0.5 : 1.5, range });
+    const { left, right, sampleRate } = bufToPcm(buf);
+    const n = maxSeconds > 0 ? Math.min(left.length, Math.round(maxSeconds * sampleRate)) : left.length;
+    return { wavBytes: encodeWav16(left.subarray(0, n), right.subarray(0, n), sampleRate), durationSec: n / sampleRate, sampleRate };
+  }
+
+  const bundleLayers = () => ir.layers.filter((l) => engine.audible(l) && (isStem(l) ? loadedStem(l.stemUrl) : l.notes.length || l.drumHits.length));
+  // Every audible track rendered alone (same length, bar 1 at sample 0) + the master, MIDI, an Ableton set and a README.
+  async function exportStemsBundle() {
+    const layers = bundleLayers();
+    if (!layers.length) throw new Error("No audible tracks to bundle");
+    return withExport("Stems...", async (status) => {
+      const t0 = performance.now();
+      const rendered = [];
+      for (let i = 0; i < layers.length; i++) {
+        const l = layers[i];
+        status(`Stems ${i + 1}/${layers.length}`);
+        const pcm = bufToPcm(await renderMix({ lead: 0, tail: 2.5, only: l.id }));
+        // Encode at once: a 16-bit WAV is half the size of the float buffer it replaces.
+        rendered.push({ id: l.id, name: displayLayerName(l), wav: encodeWav16(pcm.left, pcm.right, pcm.sampleRate) });
+      }
+      status("Master...");
+      const mb = await renderMix({ lead: 0, tail: 2.5 });
+      const mp = bufToPcm(mb);
+      status("Packing ZIP...");
+      const slug = fileSlug();
+      const midiBytes = hasDraft() ? new Uint8Array(await midiBlob(ir).arrayBuffer()) : null;
+      const zip = await exportStemsZip(ir, rendered, {
+        master: { wav: encodeWav16(mp.left, mp.right, mp.sampleRate) },
+        midiBytes, includeAls: hasDraft(), sampleRate: mp.sampleRate,
+        midiFilename: `${slug}.mid`, alsFilename: `${slug}.als`,
+      });
+      const name = `${slug}-stems.zip`;
+      download(new Blob([zip], { type: "application/zip" }), name);
+      const ms = performance.now() - t0;
+      lastExport = { bytes: zip.length, seconds: mb.duration, name, format: "zip", renderMs: Math.round(ms), encodeMs: 0 };
+      hooks.toast(`Exported ${name} (${(ms / 1000).toFixed(1)}s)`);
+      return name;
+    });
+  }
+
+  // The looped section (or the whole song) as a loop whose reverb and delay tails wrap into bar 1, so it repeats seamlessly.
+  async function exportSeamlessLoop() {
+    if (!canWav()) throw new Error("Nothing audible to loop yet");
+    const sec = loopId ? sectionSpans(ir).find((x) => x.id === loopId) : null;
+    const range = sec ? { start: sec.start, end: sec.end } : { start: 0, end: timelineBeats(ir) };
+    return withExport("Loop...", async (status) => {
+      const t0 = performance.now();
+      const buf = await renderMix({ lead: 0, tail: 3, range, onProgress: (p) => status(p < 0.99 ? `Loop ${Math.round(p * 100)}%` : "Wrapping...") });
+      const { left, right, sampleRate } = bufToPcm(buf);
+      const N = Math.min(left.length, Math.round((((range.end - range.start) * 60) / ir.bpm) * sampleRate));
+      // Two passes back to back: pass 1's tail rings on into pass 2, exactly as it does when the loop repeats.
+      const twoPasses = () => {
+        const L2 = new Float32Array(N * 2), R2 = new Float32Array(N * 2);
+        L2.set(left.subarray(0, N), 0); R2.set(right.subarray(0, N), 0);
+        L2.set(left.subarray(0, N), N); R2.set(right.subarray(0, N), N);
+        const tail = Math.min(left.length - N, N);
+        for (let i = 0; i < tail; i++) { L2[N + i] += left[N + i]; R2[N + i] += right[N + i]; }
+        return { left: L2, right: R2, sampleRate };
+      };
+      const loop = makeSeamlessLoopPcm(twoPasses, N, { sampleRate, crossfadeMs: 4 });
+      const wav = encodeWav16(loop.left, loop.right, loop.sampleRate);
+      const name = `${fileSlug()}-loop.wav`;
+      download(new Blob([wav], { type: "audio/wav" }), name);
+      lastExport = { bytes: wav.length, seconds: N / sampleRate, name, format: "wav", renderMs: Math.round(performance.now() - t0), encodeMs: 0 };
+      hooks.toast(`Exported ${name}${sec ? ` (${sec.name})` : ""}`);
+      return name;
+    });
+  }
+
+  async function exportAbletonAls() {
+    if (!hasDraft()) throw new Error("No note or drum layers for Ableton");
+    const bytes = await exportAbletonAlsBytes(ir);
+    const name = `${fileSlug()}.als`;
+    download(new Blob([bytes], { type: "application/octet-stream" }), name);
+    lastExport = { bytes: bytes.length, seconds: songSeconds(ir), name, format: "als", renderMs: 0, encodeMs: 0 };
+    hooks.toast(`Exported ${name}`);
+    return name;
+  }
+
+  // ---------- Focus Selection: click a channel name to scope the Producer to it; Shift or Alt-click a section
+  const focusCopy = () => (focus ? { ...focus } : null);
+  function syncFocusUi() {
+    if (ir.layers.length) renderTiles();
+    for (const b of $("vv-secs")?.children || []) b.classList.toggle("is-focused", Boolean(focus?.sectionId) && b.dataset.secId === focus.sectionId);
+  }
+  function setFocus(f) {
+    let next = null;
+    if (f && typeof f === "object") {
+      const l = f.layerId ? ir.layers.find((x) => x.id === f.layerId) : f.layer ? findLayer(f.layer) : null;
+      const s = f.sectionId ? sectionSpans(ir).find((x) => x.id === f.sectionId) : f.section ? findSection(ir, f.section) : null;
+      if (f.layer && !l) throw new Error(`No layer "${f.layer}" in this project`);
+      if (f.section && !s) throw new Error(`No section "${f.section}"`);
+      if (l || s) next = { layerId: l?.id || null, layerName: l ? displayLayerName(l) : null, sectionId: s?.id || null, sectionName: s?.name || null };
+    }
+    focus = next;
+    syncFocusUi();
+    hooks.onFocusChange?.(focusCopy());
+    return focusCopy();
+  }
+  const clearFocus = () => setFocus(null);
+  function toggleLayerFocus(id) {
+    const sid = focus?.sectionId || null;
+    setFocus(focus?.layerId === id ? (sid ? { sectionId: sid } : null) : { layerId: id, sectionId: sid });
+  }
+  function toggleSectionFocus(id) {
+    const lid = focus?.layerId || null;
+    setFocus(focus?.sectionId === id ? (lid ? { layerId: lid } : null) : { layerId: lid, sectionId: id });
+  }
+  // After an edit: a focused layer or section that no longer exists drops out of the focus.
+  function pruneFocus() {
+    if (!focus) return;
+    const l = focus.layerId ? ir.layers.find((x) => x.id === focus.layerId) : null;
+    const s = focus.sectionId ? sectionSpans(ir).find((x) => x.id === focus.sectionId) : null;
+    if (Boolean(l) === Boolean(focus.layerId) && Boolean(s) === Boolean(focus.sectionId)) return;
+    focus = l || s ? { layerId: l?.id || null, layerName: l ? displayLayerName(l) : null, sectionId: s?.id || null, sectionName: s?.name || null } : null;
+    hooks.onFocusChange?.(focusCopy());
+  }
+  // The Producer's "Discard" after a listen pass: back to the version before its change.
+  function discardVersion(prevV, curV = null) {
+    leaveAb();
+    if (curV && history.version !== curV) throw new Error(`Now on ${history.version || "a draft"}, not ${curV}`);
+    prevV ||= history.commitOf(curV || history.version)?.parent || null;
+    const c = prevV ? history.commitOf(prevV) : null;
+    if (!c) throw new Error(prevV ? `No version ${prevV}` : "Nothing to discard");
+    checkout(history.branches.includes(c.branch) ? c.branch : history.branch, prevV);
+    return `Back to ${prevV}`;
+  }
+
+  // ---------- Live spectrum: a passive analyser on the master output (no output connection, gain untouched)
+  function ensureAnalyser() {
+    if (analyser) return analyser;
+    const ctx = sound.ensure?.();
+    const tap = sound.master?.safety || sound.master?.limiter;
+    if (!ctx || !tap || typeof ctx.createAnalyser !== "function") return null;
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    analyser.smoothingTimeConstant = 0.72;
+    tap.connect(analyser);
+    const cv = $("dsp-spectrum");
+    if (cv) {
+      spectrum = createSpectrumAnalyzer(analyser, cv, { bars: 24 });
+      spectrum.start();
+      // The strip gives the canvas whatever room the sliders leave; too narrow to read, it steps aside.
+      new ResizeObserver(() => { cv.style.visibility = cv.clientWidth < 48 ? "hidden" : ""; spectrum.resize(); }).observe(cv);
+    }
+    return analyser;
+  }
+
+  // ---------- Context preview: a short phrase on the chosen sound in the song's own key and tempo
+  function previewInstrumentInContext(instId, { layerId = null, bars = 2, drumKit = null } = {}) {
+    const layer = layerId ? ir.layers.find((x) => x.id === layerId) || null : null;
+    const drums = layer ? isDrums(layer) : instId === "drums" || Boolean(drumKit);
+    const kit = drums ? drumKit || layer?.drumKit || "lofi" : null;
+    const inst = drums ? "drums" : normalizeInstrument(instId || layer?.instrument || "piano");
+    const pv = buildContextPreviewNotes(ir, {
+      instrument: inst, role: layer?.role, bars,
+      ...(drums ? { drumKit: kit } : {}),
+      layer: layer ? { role: layer.role, instrument: inst, drumKit: kit } : null,
+    });
+    engine.ensure(); sound.resume(); sound.preload().catch(() => {});
+    const ctx = engine.ctx, spb = 60 / (pv.bpm || ir.bpm || 120), t0 = ctx.currentTime + 0.06;
+    if (pv.kind === "drums") {
+      preloadKits(ctx, new Set([pv.drumKit]));
+      const ch = engine.drums.channel(pv.drumKit, Math.max(0.3, layer?.volume ?? 0.8));
+      for (const h of pv.drumHits) engine.drums.trigger(ch, h.drum, t0 + (h.step / 4) * spb, h.vel, { piece: layer?.drumPieces?.[h.drum] || null, ratchet: 1, stepSec: spb / 4 });
+      setTimeout(() => engine.drums.disconnect(ch), (pv.durationSec + 1.5) * 1000);
+    } else {
+      engine.syncChannels();
+      const out = layerId ? engine.channels.get(layerId)?.strip?.input || null : null;
+      const eff = effectiveLayerFx(pv.instrument, layer?.fx);
+      for (const n of pv.notes) sound.note(n.pitch, t0 + n.start * spb, Math.max(0.05, n.dur * spb * 0.96), n.vel / 127, pv.instrument, out, { sustain: eff.sustain, synth: layer?.synth || null });
+    }
+    return pv;
+  }
+  // Spacebar while the layer popover is open: hear that layer's sound in context.
+  function previewOpenLayer() {
+    const l = fxPop ? ir.layers.find((x) => x.id === fxPop.layerId) : null;
+    if (!l || isStem(l)) return false;
+    previewInstrumentInContext(isDrums(l) ? "drums" : l.instrument, { layerId: l.id, drumKit: isDrums(l) ? l.drumKit : null });
+    return true;
+  }
+
+  // ---------- FX chains on a layer (the Producer's apply_fx_chain; locked parameters stay)
+  function applyLayerFxChain(ref, chainId, scope = "all") {
+    const l = findLayer(ref);
+    if (!l) throw new Error(`No layer "${ref}" in this project`);
+    if (isStem(l) || isDrums(l)) throw new Error(`${l.name} has no FX rack`);
+    const chain = FX_CHAIN_MAP[String(chainId || "").trim()];
+    if (!chain) throw new Error(`Unknown FX chain "${chainId}"`);
+    const sc = String(scope || "all").trim().toLowerCase();
+    const res = applyChainToLayer(l, chain.id, { scope: sc });
+    editLayer(l.id, (x) => { x.fx = normalizeFx(res.fx); }, `${l.name}: ${chain.name}`);
+    refreshFxPop();
+    return `${l.name} on ${chain.name}${sc !== "all" ? ` (${sc.replace("_only", "")})` : ""}`;
+  }
+
+  // ---------- Atmosphere: the XY mood pad and its three macros drive the master bus (warmth, space, glue)
+  const ATMO_BUS_KEYS = ["warmth", "space", "glue"];
+  const ORBIT_MODES = ["still", "breathe", "orbit", "drift"];
+  const unit = (v) => (v === null || v === undefined || v === "" || !Number.isFinite(+v) ? null : Math.max(0, Math.min(1, +v)));
+  const defaultAtmo = () => { const a = xyToAtmosphere(0.5, 0.5); return { x: 0.5, y: 0.5, tension: a.tension, scatter: a.scatter, diffuse: a.diffuse }; };
+  // The song bus with the previous Atmosphere deltas taken out and the new ones put in, so moves never pile up.
+  function atmosphereBus(song, atmo) {
+    const prev = song.atmosphere ? computeAtmosphereDsp(song.atmosphere).busDeltas : null;
+    const next = computeAtmosphereDsp(atmo).busDeltas;
+    const bus = { ...normalizeBus(song.bus) };
+    for (const k of ATMO_BUS_KEYS) bus[k] = Math.round(Math.max(0, Math.min(100, (bus[k] ?? 0) - (prev?.[k] || 0) + (next[k] || 0))));
+    return normalizeBus(bus);
+  }
+  function resolveAtmosphere(p = {}) {
+    const cur = ir.atmosphere || defaultAtmo();
+    const px = unit(p.x), py = unit(p.y);
+    const x = px ?? cur.x, y = py ?? cur.y;
+    const base = px != null || py != null ? xyToAtmosphere(x, y) : cur;
+    const out = { x, y, tension: unit(p.tension) ?? base.tension, scatter: unit(p.scatter) ?? base.scatter, diffuse: unit(p.diffuse) ?? base.diffuse };
+    let orbit = p.orbit === undefined ? cur.orbit : p.orbit;
+    if (orbit === true) orbit = "orbit";
+    if (orbit === false || orbit === null) orbit = "still";
+    if (typeof orbit === "string" && ORBIT_MODES.includes(orbit.toLowerCase())) out.orbit = orbit.toLowerCase();
+    else if (orbit && typeof orbit === "object" && ORBIT_MODES.includes(orbit.mode)) out.orbit = { mode: orbit.mode, speed: Math.max(0, Math.min(4, +orbit.speed || 0.25)) };
+    return out;
+  }
+  const moodLabel = (a) => ATMOSPHERE_CORNERS[xyToAtmosphere(a.x, a.y).dominant]?.label || "Atmosphere";
+  function setAtmosphere(p = {}) {
+    leaveAb();
+    if (!ir.layers.length) throw new Error("Add something to Vibe first");
+    const atmo = resolveAtmosphere(p);
+    const bus = atmosphereBus(ir, atmo);
+    atmoLive = null;
+    const label = `Atmosphere ${moodLabel(atmo)}`;
+    setWorking({ ...ir, bus, atmosphere: atmo }, { commit: label });
+    syncOrbit();
+    lab?.syncAtmosphere();
+    return label;
+  }
+  function previewAtmosphere(p) {
+    atmoLive = atmosphereBus(ir, resolveAtmosphere(p));
+    sound.ensure(); sound.setBus(atmoLive);
+  }
+  // Breathe / Orbit / Drift: the pad moves around its set point and the bus follows, live (nothing is committed).
+  let orbitRaf = 0, orbitT0 = 0, orbitLastBus = 0, atmoDragging = false;
+  const orbitMode = () => { const o = ir.atmosphere?.orbit; return (typeof o === "string" ? o : o?.mode) || "still"; };
+  function stopOrbit() {
+    if (orbitRaf) cancelAnimationFrame(orbitRaf);
+    orbitRaf = 0;
+    if (atmoLive && !atmoDragging) { atmoLive = null; sound.setBus(ir.bus); }
+    lab?.syncAtmosphere();
+  }
+  function syncOrbit() {
+    if (orbitMode() === "still" || !ir.atmosphere) { stopOrbit(); return; }
+    if (orbitRaf) return;
+    orbitT0 = performance.now();
+    const frame = (now) => {
+      const a = ir.atmosphere, mode = orbitMode();
+      if (!a || mode === "still") { orbitRaf = 0; stopOrbit(); return; }
+      const speed = typeof a.orbit === "object" ? a.orbit.speed : mode === "orbit" ? 0.1 : 0.07;
+      const st = stepOrbit((now - orbitT0) / 1000, mode, speed, { centerX: a.x, centerY: a.y, radius: 0.2 });
+      if (!atmoDragging) {
+        lab?.showPuck(st.x, st.y, true);
+        if (now - orbitLastBus > 90) {
+          orbitLastBus = now;
+          // The macros the user set move by the same amount the orbit moves the pad's own reading.
+          const c = xyToAtmosphere(a.x, a.y), cl = (v) => Math.max(0, Math.min(1, v));
+          atmoLive = atmosphereBus(ir, { x: st.x, y: st.y, tension: cl(a.tension + st.tension - c.tension), scatter: cl(a.scatter + st.scatter - c.scatter), diffuse: cl(a.diffuse + st.diffuse - c.diffuse) });
+          if (sound.master) sound.setBus(atmoLive);
+        }
+      }
+      orbitRaf = requestAnimationFrame(frame);
+    };
+    orbitRaf = requestAnimationFrame(frame);
+  }
+
+  // ---------- Scoped Mutate: one click, one new version (A/B or undo at once)
+  const MUTATE_SCOPES = { sounds_only: "Swap Sounds", variation: "Subtle Variation", controls_only: "Remix Balance" };
+  function mutateSong(scope = "variation", seed = null) {
+    leaveAb();
+    if (!ir.layers.length) throw new Error("Add something to Vibe first");
+    const key = String(scope || "variation").trim().toLowerCase();
+    if (!MUTATE_SCOPES[key]) throw new Error("scope must be sounds_only, variation or controls_only");
+    const res = mutateSongScoped(ir, key, seed ?? ((Date.now() ^ Math.floor(Math.random() * 1e9)) >>> 0));
+    if (!res.changes.length) throw new Error(res.skipped.length ? "Every layer is locked" : "Nothing to change");
+    const c = setWorking(res.ir, { commit: MUTATE_SCOPES[key] });
+    refreshFxPop();
+    return `${MUTATE_SCOPES[key]}: ${res.changes.length} ${res.changes.length === 1 ? "change" : "changes"}${c?.v ? ` (${c.v})` : ""}`;
+  }
+
+  // ---------- Ear-Candy: procedural transitions, impacts and ambience beds as audio layers
+  const keyMidiOf = () => 60 + (parseKey(ir.key).rootPc || 0);
+  const liveCandyUrls = new Set();  // blob URLs made in this page session
+  const candyUrlCache = new Map();  // recipe -> blob URL
+  function earCandyPcm(candy, totalSec = null) {
+    const pcm = renderEarCandyPcm(candy.id, { sampleRate: SR, durationSec: candy.durationSec, seed: candy.seed, keyMidi: keyMidiOf(), bpm: ir.bpm });
+    if (!candy.seamless || !totalSec || totalSec <= pcm.durationSec + 0.01) return pcm;
+    // A seamless bed tiles end to end across the span, with soft fades at the outer edges only.
+    const n = Math.round(totalSec * pcm.sampleRate), len = pcm.left.length;
+    const L = new Float32Array(n), R = new Float32Array(n);
+    for (let i = 0; i < n; i++) { L[i] = pcm.left[i % len]; R[i] = pcm.right[i % len]; }
+    const fade = Math.min(Math.round(0.8 * pcm.sampleRate), n >> 2);
+    for (let i = 0; i < fade; i++) { const g = i / fade; L[i] *= g; R[i] *= g; L[n - 1 - i] *= g; R[n - 1 - i] *= g; }
+    return { ...pcm, left: L, right: R, durationSec: n / pcm.sampleRate };
+  }
+  function earCandyUrl(candy, totalSec = null) {
+    const key = JSON.stringify([candy.id, candy.seed, candy.durationSec, candy.seamless, totalSec ? Math.round(totalSec * 100) : 0]);
+    const hit = candyUrlCache.get(key);
+    if (hit) return hit;
+    const pcm = earCandyPcm(candy, totalSec);
+    const url = URL.createObjectURL(new Blob([encodeWav16(pcm.left, pcm.right, pcm.sampleRate)], { type: "audio/wav" }));
+    const out = { url, durationSec: pcm.durationSec };
+    liveCandyUrls.add(url); candyUrlCache.set(key, out);
+    return out;
+  }
+  // Blob URLs die with the page: an ear-candy layer keeps its recipe and renders again on load.
+  function reviveEarCandy() {
+    let changed = false;
+    for (const l of ir.layers) {
+      if (!isStem(l) || !l.earCandy || !EAR_CANDY_MAP[l.earCandy.id] || liveCandyUrls.has(l.stemUrl)) continue;
+      try {
+        l.stemUrl = earCandyUrl(l.earCandy, l.earCandy.seamless ? l.duration : null).url;
+        changed = true;
+      } catch {}
+    }
+    if (changed) engine.setSong(ir);
+  }
+  async function addEarCandy({ id, section = null, atBar = null, duration = null, volume = null } = {}) {
+    leaveAb();
+    const spec = EAR_CANDY_MAP[String(id || "").trim()];
+    if (!spec) throw new Error(`Unknown ear candy "${id}"`);
+    if (!ir.layers.length) throw new Error("Add something to Vibe first");
+    const spb = 60 / ir.bpm, bpb = meterBeats(ir.meter), total = timelineBeats(ir);
+    const wholeSong = section != null && String(section).trim().toLowerCase() === "all";
+    const sec = section != null && !wholeSong ? findSection(ir, section) : null;
+    if (section != null && !wholeSong && !sec) throw new Error(`No section "${section}"`);
+    const spans = sectionSpans(ir);
+    const hasBar = Number.isFinite(+atBar) && atBar !== null && atBar !== "";
+    // Where it lands: a bar, a section, else the whole song for a bed and the first section change for a hit.
+    const atBeat = hasBar ? Math.min(total, (Math.max(1, +atBar) - 1) * bpb) : sec ? sec.start : spec.seamless || wholeSong ? 0 : spans[1]?.start ?? 0;
+    const durationSec = Number.isFinite(+duration) && +duration > 0 ? Math.min(30, +duration) : spec.defaultDur;
+    let offsetSec = atBeat * spb, totalSec = null;
+    if (spec.seamless) {
+      const spanBeats = sec ? sec.end - sec.start : total - atBeat;
+      totalSec = Math.max(durationSec, spanBeats * spb);
+    } else if (spec.group === "transitions" && spec.id !== "sub_drop") {
+      offsetSec -= durationSec * 0.88; // a riser or reverse peaks on the downbeat it leads into
+    }
+    offsetSec = Math.max(0, offsetSec);
+    const candy = { id: spec.id, seed: Math.floor(Math.random() * 1e9), atBeat, durationSec, seamless: spec.seamless };
+    const { url, durationSec: len } = earCandyUrl(candy, totalSec);
+    const next = structuredClone(ir);
+    const taken = new Set(next.layers.map((l) => l.id));
+    let lid = `fx-${spec.id.replace(/_/g, "-")}`;
+    for (let n = 2; taken.has(lid); n++) lid = `fx-${spec.id.replace(/_/g, "-")}-${n}`;
+    const vol = unit(volume) ?? (spec.seamless ? 0.42 : 0.72);
+    next.layers.push({ sourceMode: "stem", stemUrl: url, stemName: spec.name, kind: "lego", id: lid, name: spec.name, offsetSec, duration: len, volume: vol, earCandy: candy });
+    if (next.mixSource === "draft") next.mixSource = "all";
+    const where = sec ? ` at ${sec.name}` : hasBar ? ` at bar ${Math.max(1, Math.round(+atBar))}` : "";
+    const c = setWorking(next, { commit: `+ ${spec.name}${where}` });
+    await loadStems([url]);
+    return `Added ${spec.name}${where}${c?.v ? ` (${c.v})` : ""}`;
+  }
+  let candyPreview = null;
+  function playEarCandy(id) {
+    const ctx = engine.ensure(); sound.resume();
+    try { candyPreview?.stop(); } catch {}
+    const src = ctx.createBufferSource();
+    src.buffer = renderEarCandyAudioBuffer(ctx, id, { keyMidi: keyMidiOf(), bpm: ir.bpm, seed: 1 });
+    const g = ctx.createGain(); g.gain.value = 0.8;
+    src.connect(g).connect(sound.comp || ctx.destination);
+    src.start(ctx.currentTime + 0.02);
+    candyPreview = src;
+  }
+
+  // ---------- Sample Crate: drop a loop, slice it on its transients, audition, map the strongest hits into the Drum Rack
+  let crate = null; // { name, buffer, slices }
+  let crateSrc = null;
+  async function loadCrate(file) {
+    if (!file) return null;
+    if (file.size > 60 * 1024 * 1024) throw new Error("That file is too large for the crate");
+    const ctx = engine.ensure();
+    const buffer = await ctx.decodeAudioData(await file.arrayBuffer());
+    const left = buffer.getChannelData(0), right = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : left;
+    const slices = sliceAudioTransients({ left, right }, buffer.sampleRate, { maxSlices: 16 });
+    if (!slices.length) throw new Error("No hits found in that file");
+    crate = { name: file.name, buffer, slices };
+    return crate;
+  }
+  function playCrateSlice(i) {
+    const s = crate?.slices[i]; if (!s) return;
+    const ctx = engine.ensure(); sound.resume();
+    try { crateSrc?.stop(); } catch {}
+    const src = ctx.createBufferSource(); src.buffer = crate.buffer;
+    src.connect(sound.comp || ctx.destination);
+    src.start(ctx.currentTime + 0.01, s.startSec, Math.max(0.03, Math.min(2, s.endSec - s.startSec)));
+    crateSrc = src;
+  }
+  function sliceFile(s, voice) {
+    const b = crate.buffer, sr = b.sampleRate;
+    const L0 = b.getChannelData(0), R0 = b.numberOfChannels > 1 ? b.getChannelData(1) : L0;
+    const end = Math.min(s.endSample, s.startSample + Math.round(1.5 * sr));
+    const n = Math.max(32, end - s.startSample);
+    const L = L0.slice(s.startSample, s.startSample + n), R = R0.slice(s.startSample, s.startSample + n);
+    const fade = Math.min(Math.round(0.012 * sr), n >> 1);
+    for (let i = 0; i < fade; i++) { const g = i / fade; L[n - 1 - i] *= g; R[n - 1 - i] *= g; }
+    const base = crate.name.replace(/\.[^.]+$/, "").slice(0, 40) || "crate";
+    return new File([encodeWav16(L, R, sr)], `${base}-${s.index + 1}-${voice}.wav`, { type: "audio/wav", lastModified: Date.now() + s.index });
+  }
+  // The loudest slices, ordered dark to bright, take kick, tom, snare, clap, open hat and closed hat in turn.
+  async function crateToDrumRack() {
+    if (!crate) throw new Error("Drop a loop into the crate first");
+    const target = ir.layers.find((x) => x.id === rackLayerId && isDrums(x))
+      || (focus?.layerId && ir.layers.find((x) => x.id === focus.layerId && isDrums(x)))
+      || ir.layers.find((x) => isDrums(x) && !x.locked);
+    if (!target) throw new Error("Add a drum layer first");
+    if (target.locked) throw new Error(`${target.name} is locked`);
+    const voices = ["kick", "tom", "snare", "clap", "oh", "ch"];
+    const top = [...crate.slices].sort((a, b) => b.peakDb - a.peakDb).slice(0, voices.length).sort((a, b) => a.brightness - b.brightness);
+    const picks = top.map((s, i) => ({ s, voice: voices[top.length === 1 ? 0 : Math.round((i * (voices.length - 1)) / (top.length - 1))] }));
+    const ids = [];
+    for (const { s, voice } of picks) ids.push({ voice, id: await loadDrumSample(voice, sliceFile(s, voice)) });
+    editLayer(target.id, (x) => {
+      const pieces = { ...(x.drumPieces || {}) };
+      for (const { voice, id } of ids) pieces[voice] = { ...(pieces[voice] || {}), customSampleId: id };
+      x.drumPieces = pieces;
+    }, `Crate: ${ids.length} hits into ${target.name}`);
+    return `Loaded ${ids.length} crate hits into ${target.name}`;
+  }
+
+  // ---------- Sound Lab popover (#lab-pop): Atmosphere | Mutate | Ear-Candy | Crate
+  const labPop = $("lab-pop");
+  let labTab = "atmosphere";
+  let lab = null; // { syncAtmosphere, showPuck } once built
+  const LAB_TABS = [["atmosphere", "Atmosphere"], ["mutate", "Mutate"], ["candy", "Ear-Candy"], ["crate", "Crate"]];
+  const GROUP_LABEL = { transitions: "Transitions", impacts: "Impacts", ambience: "Ambience" };
+  const labRun = (fn) => Promise.resolve().then(fn).then((t) => { if (t) hooks.toast(t); }, (e) => hooks.toast(String(e?.message || e)));
+
+  function buildLab() {
+    const tabs = el("div", "lab-tabs"); tabs.setAttribute("role", "tablist");
+    const panels = {};
+    for (const [id, label] of LAB_TABS) {
+      const b = btn("lab-tab", label, () => selectLab(id));
+      b.dataset.tab = id; b.setAttribute("role", "tab");
+      tabs.append(b);
+      panels[id] = el("div", `lab-panel lab-${id}`); panels[id].setAttribute("role", "tabpanel");
+    }
+    labPop.replaceChildren(tabs, ...Object.values(panels));
+
+    // Atmosphere: XY pad, three macros, motion.
+    const pad = el("div", "xy-pad"); pad.setAttribute("role", "slider"); pad.tabIndex = 0;
+    pad.setAttribute("aria-label", "Atmosphere");
+    for (const [cls, c] of [["tl", "dreamy"], ["tr", "explosive"], ["bl", "intimate"], ["br", "driving"]]) {
+      const k = el("span", `xy-corner ${cls}`, ATMOSPHERE_CORNERS[c].label);
+      k.dataset.tip = ATMOSPHERE_CORNERS[c].summary;
+      pad.append(k);
+    }
+    const puck = el("span", "xy-puck");
+    pad.append(puck);
+    const showPuck = (x, y, moving = false) => {
+      puck.style.left = `${x * 100}%`; puck.style.top = `${(1 - y) * 100}%`;
+      puck.classList.toggle("is-moving", moving);
+    };
+    const at = (e) => { const r = pad.getBoundingClientRect(); return { x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)), y: Math.max(0, Math.min(1, 1 - (e.clientY - r.top) / r.height)) }; };
+    let dragXY = null;
+    pad.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      if (!ir.layers.length) { hooks.toast("Add something to Vibe first"); return; }
+      pad.setPointerCapture(e.pointerId); atmoDragging = true;
+      dragXY = at(e); showPuck(dragXY.x, dragXY.y); previewAtmosphere(dragXY); syncMacros(resolveAtmosphere(dragXY));
+    });
+    pad.addEventListener("pointermove", (e) => {
+      if (!dragXY) return;
+      dragXY = at(e); showPuck(dragXY.x, dragXY.y); previewAtmosphere(dragXY); syncMacros(resolveAtmosphere(dragXY));
+    });
+    const endDrag = (e) => {
+      if (!dragXY) return;
+      const p = dragXY; dragXY = null; atmoDragging = false;
+      if (e.type === "pointercancel") { atmoLive = null; sound.setBus(ir.bus); syncAtmosphere(); return; }
+      labRun(() => setAtmosphere(p));
+    };
+    pad.addEventListener("pointerup", endDrag);
+    pad.addEventListener("pointercancel", endDrag);
+    pad.addEventListener("keydown", (e) => {
+      const d = { ArrowLeft: [-0.05, 0], ArrowRight: [0.05, 0], ArrowUp: [0, 0.05], ArrowDown: [0, -0.05] }[e.key];
+      if (!d || !ir.layers.length) return;
+      e.preventDefault();
+      const a = ir.atmosphere || defaultAtmo();
+      labRun(() => { setAtmosphere({ x: a.x + d[0], y: a.y + d[1] }); });
+    });
+    const macroRows = {};
+    const macros = el("div", "lab-macros");
+    for (const [k, label, tip] of [["tension", "Tension", "Brightness, drive and glue"], ["scatter", "Scatter", "Width, echo and motion"], ["diffuse", "Diffuse", "Reverb and haze"]]) {
+      const row = el("label", "prk-row lab-row"); row.dataset.tip = tip;
+      const inp = el("input"); inp.type = "range"; inp.min = "0"; inp.max = "100"; inp.step = "1"; inp.setAttribute("aria-label", label);
+      const out = el("output", "", "");
+      inp.oninput = () => {
+        const v = Number(inp.value);
+        inp.style.setProperty("--v", `${v}%`); out.textContent = String(v);
+        if (ir.layers.length) { atmoDragging = true; previewAtmosphere({ [k]: v / 100 }); }
+      };
+      inp.onchange = () => { atmoDragging = false; labRun(() => setAtmosphere({ [k]: Number(inp.value) / 100 })); };
+      row.append(el("span", "", label), inp, out);
+      macroRows[k] = { inp, out };
+      macros.append(row);
+    }
+    const syncMacros = (a) => {
+      for (const [k, { inp, out }] of Object.entries(macroRows)) {
+        if (document.activeElement === inp && atmoDragging) continue;
+        const v = Math.round((a[k] ?? 0.5) * 100);
+        inp.value = String(v); inp.style.setProperty("--v", `${v}%`); out.textContent = String(v);
+      }
+    };
+    const motion = el("div", "prk-pills lab-motion");
+    const motionBtns = [["still", "Still"], ["breathe", "Breathe"], ["orbit", "Orbit"]].map(([m, label]) => {
+      const b = btn("prk-pill", label, () => labRun(() => setAtmosphere({ orbit: m })));
+      b.dataset.v = m; motion.append(b); return b;
+    });
+    const motionRow = el("div", "lab-motion-row");
+    motionRow.append(el("span", "lab-k", "Motion"), motion);
+    panels.atmosphere.append(pad, macros, motionRow);
+    function syncAtmosphere() {
+      const a = ir.atmosphere || defaultAtmo();
+      if (!orbitRaf && !dragXY) showPuck(a.x, a.y);
+      syncMacros(a);
+      const m = orbitMode();
+      for (const b of motionBtns) b.setAttribute("aria-pressed", String(b.dataset.v === m));
+      pad.classList.toggle("is-empty", !ir.layers.length);
+    }
+
+    // Mutate: three one-click variations.
+    const grid = el("div", "lab-mutate-grid");
+    for (const [scope, title, tip, glyph] of [
+      ["sounds_only", "Swap Sounds", "New instruments and kits, same notes", "M4 8h12l-3-3M16 12H4l3 3"],
+      ["variation", "Subtle Variation", "Small note and groove changes, same feel", "M3 12c3-6 5 6 8 0s5 6 6 0"],
+      ["controls_only", "Remix Balance", "New levels, pans and FX, same parts", "M5 4v12M10 4v12M15 4v12M3 7h4M8 13h4M13 9h4"],
+    ]) {
+      const b = btn("lab-card", "", () => labRun(() => mutateSong(scope)));
+      b.innerHTML = `<svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="${glyph}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      b.append(el("b", "", title));
+      b.dataset.tip = tip;
+      grid.append(b);
+    }
+    panels.mutate.append(grid);
+
+    // Ear-Candy: where it lands, then 18 designs in three groups.
+    const whereRow = el("div", "lab-motion-row");
+    const where = el("select", "prk-select ec-where"); where.setAttribute("aria-label", "Where ear candy lands");
+    whereRow.append(el("span", "lab-k", "Where"), where);
+    const list = el("div", "ec-list");
+    for (const g of EAR_CANDY_GROUPS) {
+      list.append(el("div", "ec-head", GROUP_LABEL[g] || titleCase(g)));
+      for (const d of EAR_CANDY_CATALOG.filter((x) => x.group === g)) {
+        const row = el("div", "ec-row");
+        const name = el("span", "ec-name", d.name); name.dataset.tip = d.summary;
+        const play = btn("ec-play", "", () => { try { playEarCandy(d.id); } catch (e) { hooks.toast(String(e?.message || e)); } });
+        play.innerHTML = ICON.play; play.setAttribute("aria-label", `Play ${d.name}`);
+        const add = btn("ec-add", "+ Add", () => labRun(() => addEarCandy({ id: d.id, section: where.value || null })));
+        add.setAttribute("aria-label", `Add ${d.name}`);
+        row.append(play, name, add);
+        list.append(row);
+      }
+    }
+    panels.candy.append(whereRow, list);
+    const syncWhere = () => {
+      const keep = where.options.length ? where.value : focus?.sectionId || "";
+      where.replaceChildren(new Option("Auto", ""), new Option("Whole song", "all"));
+      for (const s of sectionSpans(ir)) where.append(new Option(s.name, s.id));
+      where.value = [...where.options].some((o) => o.value === keep) ? keep : "";
+    };
+
+    // Crate: drop or pick, waveform with slice markers, 16 pads, load into the Drum Rack.
+    const drop = el("label", "crate-drop");
+    const file = el("input"); file.type = "file"; file.accept = "audio/*,.wav,.mp3,.flac,.ogg,.aif,.aiff"; file.hidden = true;
+    const dropText = el("span", "", "Drop a loop or choose a file");
+    drop.append(file, dropText);
+    const wave = el("canvas", "crate-wave"); wave.height = 56;
+    const pads = el("div", "crate-pads");
+    const crateFoot = el("div", "crate-foot");
+    const crateName = el("span", "crate-name", "");
+    const toRack = btn("btn primary crate-load", "Load to Drum Rack", () => labRun(() => crateToDrumRack()));
+    crateFoot.append(crateName, toRack);
+    panels.crate.append(drop, wave, pads, crateFoot);
+    const ingest = (f) => {
+      if (!f) return;
+      dropText.textContent = "Slicing...";
+      labRun(async () => { await loadCrate(f); syncCrate(); return null; }).finally(() => { dropText.textContent = crate ? "Drop another loop" : "Drop a loop or choose a file"; });
+    };
+    file.onchange = () => { ingest(file.files?.[0]); file.value = ""; };
+    drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("is-over"); });
+    drop.addEventListener("dragleave", () => drop.classList.remove("is-over"));
+    drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("is-over"); ingest(e.dataTransfer?.files?.[0]); });
+    function syncCrate() {
+      const has = Boolean(crate);
+      wave.hidden = pads.hidden = crateFoot.hidden = !has;
+      drop.classList.toggle("is-loaded", has);
+      if (!has) return;
+      crateName.textContent = crate.name;
+      pads.replaceChildren(...Array.from({ length: 16 }, (_, i) => {
+        const b = btn("crate-pad", String(i + 1), () => playCrateSlice(i));
+        b.disabled = i >= crate.slices.length;
+        return b;
+      }));
+      requestAnimationFrame(drawCrate);
+    }
+    function drawCrate() {
+      if (!crate || wave.hidden) return;
+      const dpr = Math.min(2, devicePixelRatio || 1), w = Math.max(1, wave.clientWidth), h = 56;
+      wave.width = Math.round(w * dpr); wave.height = Math.round(h * dpr);
+      const x = wave.getContext("2d"); x.setTransform(dpr, 0, 0, dpr, 0, 0); x.clearRect(0, 0, w, h);
+      const data = crate.buffer.getChannelData(0), step = Math.max(1, Math.floor(data.length / w));
+      x.fillStyle = cssVar("--text3");
+      for (let px = 0; px < w; px++) {
+        let mn = 0, mx = 0;
+        for (let i = px * step, e = Math.min(data.length, i + step); i < e; i++) { const v = data[i]; if (v < mn) mn = v; else if (v > mx) mx = v; }
+        x.fillRect(px, h / 2 - mx * h * 0.46, 1, Math.max(1, (mx - mn) * h * 0.46));
+      }
+      x.fillStyle = cssVar("--layer-1");
+      for (const s of crate.slices) x.fillRect(Math.round((s.startSample / data.length) * w), 0, 1.5, h);
+    }
+    syncCrate();
+
+    function selectLab(id) {
+      labTab = id;
+      for (const b of tabs.children) { const on = b.dataset.tab === id; b.setAttribute("aria-selected", String(on)); b.tabIndex = on ? 0 : -1; }
+      for (const [k, p] of Object.entries(panels)) p.hidden = k !== id;
+      if (id === "atmosphere") syncAtmosphere();
+      if (id === "candy") syncWhere();
+      if (id === "crate") requestAnimationFrame(drawCrate);
+      if (labPop.matches(":popover-open")) placeLab();
+    }
+    return { selectLab, syncAtmosphere, showPuck, syncWhere };
+  }
+  let labAnchor = null;
+  function placeLab() {
+    const a = labAnchor?.isConnected ? labAnchor : $("vv-lab");
+    if (!a) return;
+    const r = a.getBoundingClientRect(), w = labPop.offsetWidth || 340, h = labPop.offsetHeight || 400;
+    labPop.style.left = `${Math.max(12, Math.min(r.right - w, innerWidth - w - 12))}px`;
+    labPop.style.top = `${Math.max(12, Math.min(r.bottom + 6, innerHeight - h - 12))}px`;
+  }
+  function openLab(anchor = null, tab = null) {
+    if (!labPop) return false;
+    lab ||= buildLab();
+    labAnchor = anchor;
+    lab.selectLab(tab || labTab);
+    try { labPop.showPopover(); } catch {}
+    placeLab();
+    return true;
+  }
+
+  // A click on the button that light-dismissed the popover closes it rather than opening it again.
+  let labClosedAt = 0;
+  labPop?.addEventListener("toggle", (e) => { if (e.newState === "closed") labClosedAt = performance.now(); });
+  if ($("vv-lab")) $("vv-lab").onclick = (e) => { if (performance.now() - labClosedAt > 250) openLab(e.currentTarget); };
 
   // ---------- ACE-Step Lego (add a real audio layer) and Repaint (regenerate a time span), run on the Studio
   const JOBS_KEY = "studio.vibe.jobs";
@@ -3240,7 +3950,8 @@ export function createVibe(hooks) {
 
   function applyAssistantPatch(data) {
     leaveAb();
-    const res = applyPatch(ir, data);
+    const scoped = focus && data && !data.overrideFocus ? { ...data, _focus: focus } : data;
+    const res = applyPatch(ir, scoped);
     let c = null;
     if (res.applied.length) { c = setWorking(res.ir, { commit: res.message }); refreshFxPop(); }
     return { badges: res.badges, summary: patchSummary(res), v: c?.v, skipped: res.skipped, errors: res.errors };
@@ -3309,6 +4020,7 @@ export function createVibe(hooks) {
     onStateChange: () => dec?.syncHeader(),
   });
   dec.mountHeader(document.querySelector(".vv-head"), $("vv-starters"));
+  if ($("vv-lab")) document.querySelector(".vv-head").insertBefore($("vv-lab"), $("vv-starters")); // Sound Lab sits right beside + Starter
   // "+ Starter" folds to "+" when a crowded header needs the room (see .vv-head container rules).
   $("vv-starters").replaceChildren("+", el("span", "vv-lbl", " Starter"));
   $("vv-starters").setAttribute("aria-label", "Starter");
@@ -3320,6 +4032,7 @@ export function createVibe(hooks) {
   }
 
   render(); ensureLoaded();
+  syncOrbit();
   dec.resume();
 
   return {
@@ -3415,6 +4128,19 @@ export function createVibe(hooks) {
     catalog,
     context,
     applyPatch: applyAssistantPatch,
+    // v0.5: Focus Selection, listen-and-improve support, Export Pro, context preview and the Sound Lab.
+    getFocus: focusCopy,
+    setFocus: (f) => setFocus(f),
+    clearFocus: () => clearFocus(),
+    discardVersion: (prevV, curV) => discardVersion(prevV, curV),
+    renderMasterWav: (opts) => renderMasterWav(opts),
+    exportStemsZip: () => exportStemsBundle(),
+    exportSeamlessLoop: () => exportSeamlessLoop(),
+    exportAbletonAls: () => exportAbletonAls(),
+    previewInstrumentInContext: (instId, opts) => previewInstrumentInContext(instId, opts),
+    previewOpenLayer: () => previewOpenLayer(),
+    openSoundLab: (tab) => openLab(null, tab),
+    get analyser() { return analyser || ensureAnalyser(); },
     // Actions the assistant runs; each returns a short past-tense label for the chat, or throws.
     act: {
       setBpm(bpm) { leaveAb(); const v = Math.round(Number(bpm)); if (!(v >= 40 && v <= 220)) throw new Error("BPM must be 40 to 220"); setWorking({ ...ir, bpm: v }, { commit: `Tempo ${v} BPM` }); return `Tempo ${v} BPM`; },
@@ -3462,6 +4188,18 @@ export function createVibe(hooks) {
         return `Making a cover${p.title ? ` of ${p.title}` : ""}`;
       },
       exportMidi: () => `Exported ${exportMidi()}`,
+      async exportStemsZip() { return `Exported ${await exportStemsBundle()}`; },
+      async exportSeamlessLoop() { return `Exported ${await exportSeamlessLoop()}`; },
+      async exportAbletonAls() { return `Exported ${await exportAbletonAls()}`; },
+      applyFxChain: (layer, chain, scope) => applyLayerFxChain(layer, chain, scope),
+      setAtmosphere: (p) => setAtmosphere(p),
+      mutateSong: (scope, seed) => mutateSong(scope, seed),
+      addEarCandy: (p) => addEarCandy(p),
+      setFocus({ layer = null, section = null, clear = false } = {}) {
+        if (clear || (!layer && !section)) { clearFocus(); return "Focus cleared"; }
+        const f = setFocus({ layer, section });
+        return `Focused on ${[f?.layerName, f?.sectionName].filter(Boolean).join(" in ")}`;
+      },
       exportAbc: () => `Exported ${exportAbc()}`,
       loopSection(ref, play = false) {
         const off = ref == null || /^(|off|none|null)$/i.test(String(ref).trim());

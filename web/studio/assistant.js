@@ -66,11 +66,16 @@ const ICON = {
   chev: '<svg class="as-chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 4.2 10 8l-4 3.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   check: '<svg class="as-chk" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M3.5 8.4 6.6 11.4 12.6 4.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   fail: '<svg class="as-chk fail" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M4.8 4.8 11.2 11.2M11.2 4.8 4.8 11.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
+  keep: '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M3.5 8.4 6.6 11.4 12.6 4.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  undo: '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M5.5 3.8 2.8 6.5l2.7 2.7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.2 6.5h6a3.6 3.6 0 0 1 0 7.2H7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+  ear: '<svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M3 10h1.6M6.2 7v6M9.4 4.5v11M12.6 7.5v5M15.8 9v2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+  spin: '<span class="as-vspin" aria-hidden="true"></span>',
 };
 
 // hooks: context(), song() (the Vibe Song IR), catalog(), applyPatch(patch), actions{name: fn(args) -> label},
 // mountHum(mel, meta), mountScore(model, meta), uploadAudio(file), openInVibe(id), useInCover(id), checkout(v),
-// toast(text), legacyChat() (older Vibe chat to carry over).
+// toast(text), legacyChat() (older Vibe chat to carry over). v0.5: getFocus() / clearFocus() (the Focus Selection),
+// currentVersion() (the version before a patch), discardVersion(prevV, v), renderMasterWav() (the mix as WAV bytes).
 export function createAssistant(hooks) {
   const app = document.querySelector(".app");
   const log = $("as-log"), input = $("as-input");
@@ -147,7 +152,7 @@ export function createAssistant(hooks) {
   }
   const isOpen = () => app.classList.contains("as-open");
   function tile() {
-    const state = streaming || hum.busy ? "working" : unread ? "ready" : "idle";
+    const state = streaming || hum.busy || listening ? "working" : unread ? "ready" : "idle";
     for (const t of document.querySelectorAll(".as-tile")) t.dataset.state = state;
     $("as-rail-tile").setAttribute("aria-label", state === "ready" ? "Producer - answer ready" : state === "working" ? "Producer - working" : "Producer");
   }
@@ -191,6 +196,20 @@ export function createAssistant(hooks) {
     clipping: { en: "headroom risk", ru: "перегруз по громкости" },
     empty: { en: "empty track", ru: "пустой слой" },
   };
+  // Earshot flags in plain words (the acoustic report's fixed vocabulary).
+  const EARS_FLAGS = {
+    clipping: { en: "clipping", ru: "перегруз" },
+    dc_offset: { en: "DC offset", ru: "смещение постоянной" },
+    muddy_low_mids: { en: "muddy low mids", ru: "грязь в низкой середине" },
+    harsh_presence: { en: "harsh highs", ru: "резкий верх" },
+    thin_low_end: { en: "thin low end", ru: "мало низа" },
+    over_compressed: { en: "over-compressed", ru: "пережат" },
+    too_quiet: { en: "too quiet", ru: "слишком тихо" },
+    narrow_mono: { en: "narrow stereo", ru: "узкая стереобаза" },
+    phase_issues: { en: "phase issues", ru: "проблемы с фазой" },
+    cut_tail: { en: "cut-off tail", ru: "обрезанный хвост" },
+    clicks: { en: "clicks", ru: "щелчки" },
+  };
   const prettySkill = (name, ru) => SKILL_NAMES[name]?.[ru ? "ru" : "en"] || String(name || "").replace(/[-_]+/g, " ");
   function humanTraceStep(t, ru, hasSong) {
     if (t.kind === "skill") {
@@ -210,6 +229,17 @@ export function createAssistant(hooks) {
       }
       const names = issues.slice(0, 2).map((k) => ISSUE_NAMES[k]?.[ru ? "ru" : "en"] || k).join(", ");
       return ru ? `Проверил микс (${score}/100) - заметил ${names}` : `Checked mix (${score}/100) - spotted ${names}`;
+    }
+    if (t.kind === "focus") {
+      const where = [t.layer, t.section].filter(Boolean).join(" · ");
+      return ru ? `Фокус - ${where || "выбранный слой"}` : `Focused on ${where || "the selection"}`;
+    }
+    if (t.kind === "taste") return ru ? "Учёл твой вкус" : "Applied your taste memory";
+    if (t.kind === "ears") {
+      const lufs = Number.isFinite(+t.lufs) && t.lufs !== null && t.lufs !== "" ? (+t.lufs).toFixed(1) : null;
+      const flags = Array.isArray(t.flags) ? t.flags.slice(0, 2).map((f) => EARS_FLAGS[f]?.[ru ? "ru" : "en"] || String(f).replace(/_/g, " ")) : [];
+      const base = ru ? `Прослушал микс${lufs ? ` - ${lufs} LUFS` : ""}` : `Listened to mix${lufs ? ` - ${lufs} LUFS` : ""}`;
+      return flags.length ? `${base}, ${ru ? "заметил" : "heard"} ${flags.join(", ")}` : base;
     }
     if (t.kind === "prompt") {
       if (ru) return hasSong ? "Продумываю правки аранжировки..." : "Продумываю аранжировку...";
@@ -270,7 +300,11 @@ export function createAssistant(hooks) {
       if (!m.v) return null;
       const v = btn("as-ver-tag", m.v, (e) => { e.preventDefault(); e.stopPropagation(); hooks.checkout(m.v); });
       v.title = ru ? `Открыть ${m.v}` : `Open ${m.v} in Vibe`;
-      return v;
+      const verdict = verdictEl(m, ru);
+      if (!verdict) return v;
+      const group = el("span", "as-ver-group");
+      group.append(v, verdict);
+      return group;
     };
     if (!pills.length) {
       const bar = el("div", "as-chg-single");
@@ -309,6 +343,52 @@ export function createAssistant(hooks) {
     return d;
   }
 
+  // Keep / Discard on the newest version a reply made; after a choice, one quiet word in their place.
+  const latestVersionMessage = () => { for (let i = data.messages.length - 1; i >= 0; i--) { const x = data.messages[i]; if (x.role !== "user" && x.v) return x; } return null; };
+  function verdictEl(m, ru) {
+    if (m.verdict) return el("span", `as-verdict-done ${m.verdict}`, m.verdict === "kept" ? (ru ? "Оставлено" : "Kept") : (ru ? "Откачено" : "Discarded"));
+    if (m.phase || latestVersionMessage() !== m) return null;
+    const box = el("span", "as-verdict");
+    const keep = btn("as-ver-tag as-keep-btn", "", (e) => { e.preventDefault(); e.stopPropagation(); decide(m, "kept", box); });
+    keep.insertAdjacentHTML("afterbegin", ICON.keep);
+    keep.append(el("span", "", ru ? "Оставить" : "Keep"));
+    keep.dataset.tip = ru ? "Оставить и запомнить вкус" : "Keep and remember this taste";
+    const discard = btn("as-ver-tag as-discard-btn", "", (e) => { e.preventDefault(); e.stopPropagation(); decide(m, "discarded", box); });
+    discard.insertAdjacentHTML("afterbegin", ICON.undo);
+    discard.append(el("span", "", ru ? "Откатить" : "Discard"));
+    discard.dataset.tip = ru ? `Вернуться к ${m.prevV || "прошлой версии"}` : `Back to ${m.prevV || "the previous version"}`;
+    box.append(keep, discard);
+    return box;
+  }
+  function tasteMeta(m) {
+    const song = hooks.song?.() || {};
+    const instruments = [...new Set((song.layers || []).map((l) => l.instrument).filter((x) => x && x !== "stem"))].slice(0, 8);
+    return { title: song.title || "", bpm: song.bpm || null, key: song.key || "", instruments, summary: (m.pills || []).map((p) => p.text).slice(0, 4) };
+  }
+  function tasteSignal(action, meta) {
+    fetch("/api/taste/signal", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, meta }) }).catch(() => {});
+  }
+  async function decide(m, verdict, box) {
+    if (m.verdict) return;
+    const meta = tasteMeta(m); // the version being judged, read before a discard moves away from it
+    m.verdict = verdict;
+    save();
+    const host = box.closest(".as-chg-single, .as-changes");
+    if (host) host.replaceWith(changesEl(m));
+    if (verdict === "kept") {
+      tasteSignal("keep", meta);
+      hooks.toast?.("Saved to taste memory");
+      return;
+    }
+    tasteSignal("discard", meta);
+    try {
+      if (hooks.discardVersion) await hooks.discardVersion(m.prevV || null, m.v);
+      else if (m.prevV && hooks.checkout) await hooks.checkout(m.prevV);
+      else await hooks.actions?.undo?.();
+      hooks.toast?.(m.prevV ? `Back to ${m.prevV}` : "Change discarded");
+    } catch (e) { hooks.toast?.(String(e.message || e)); }
+  }
+
   function messageEl(m) {
     const wrap = el("div", `as-msg ${m.role === "user" ? "me" : "ai"}`);
     const text = m.role === "user" ? m.content : prose(m.content);
@@ -325,14 +405,16 @@ export function createAssistant(hooks) {
   function apiMessages() {
     return data.messages.filter((m) => m.content || m.pills?.length).slice(-16).map((m) => ({
       role: m.role,
-      content: m.role === "user" ? m.content : `${prose(m.content)}${m.pills?.length ? `\n[done: ${m.pills.map((p) => (p.ok ? p.text : `failed - ${p.text}`)).join("; ")}]` : ""}`,
+      content: m.role === "user" ? m.content : `${prose(m.content)}${m.pills?.length ? `\n[done: ${m.pills.map((p) => (p.ok ? p.text : `failed - ${p.text}`)).join("; ")}]` : ""}${m.verdict ? `\n[user ${m.verdict} ${m.v || "this version"}]` : ""}`,
     }));
   }
 
   // ---------- one turn: stream the reply, run its action blocks in order as they arrive
-  async function send(text) {
+  async function send(text, opts = {}) {
     text = String(text || "").trim();
     if (!text || streaming) return;
+    const listenReport = opts?.listenReport || null;
+    const turnFocus = currentFocus();
     if (!isOpen()) setOpen(true, { focus: false });
     input.value = ""; autoSize();
     if (!data.messages.length && (!data.title || data.title === "New chat" || data.title === "Producer")) {
@@ -340,7 +422,7 @@ export function createAssistant(hooks) {
       syncChatHeader();
     }
     data.messages.push({ role: "user", content: text, at: Date.now() });
-    const reply = { role: "assistant", content: "", at: Date.now(), pills: [], traces: [], lang: isRu(text) ? "ru" : "en", phase: "thinking" };
+    const reply = { role: "assistant", content: "", at: Date.now(), pills: [], traces: [], lang: isRu(text) ? "ru" : "en", phase: "thinking", verdict: null };
     data.messages.push(reply);
     render();
     const node = log.lastElementChild;
@@ -420,7 +502,7 @@ export function createAssistant(hooks) {
           applyNode.remove(); applyNode = null;
         }
       }
-      const chgKey = `${reply.v || ""}|${reply.pills.map((p) => `${p.ok ? 1 : 0}:${p.text}`).join("|")}`;
+      const chgKey = `${reply.v || ""}|${reply.phase ? 1 : 0}|${reply.verdict || ""}|${reply.pills.map((p) => `${p.ok ? 1 : 0}:${p.text}`).join("|")}`;
       if (chgKey !== lastChgKey) {
         lastChgKey = chgKey;
         if (reply.pills.length || reply.v) {
@@ -429,6 +511,8 @@ export function createAssistant(hooks) {
           else if (errNode) errNode.before(next);
           else node.append(next);
           chgNode = next;
+          // A newer version retires the Keep / Discard choice on older replies.
+          if (reply.v) for (const old of log.querySelectorAll(".as-verdict")) if (!node.contains(old)) old.remove();
         } else if (chgNode) {
           chgNode.remove(); chgNode = null;
         }
@@ -463,7 +547,7 @@ export function createAssistant(hooks) {
     try {
       const r = await fetch("/api/vibe/chat", {
         method: "POST", headers: { "Content-Type": "application/json" }, signal: ctrl.signal,
-        body: JSON.stringify({ messages: apiMessages(), songIr: hooks.song(), catalog: hooks.catalog(), context: withDeconstruct(hooks.context()) }),
+        body: JSON.stringify({ messages: apiMessages(), songIr: hooks.song(), catalog: hooks.catalog(), context: withDeconstruct(hooks.context()), focus: turnFocus, listenReport }),
       });
       if (!r.ok || !r.body) throw new Error(`Assistant unavailable (HTTP ${r.status})`);
       await readSse(r.body, (event, payload) => {
@@ -472,10 +556,13 @@ export function createAssistant(hooks) {
           reply.content += payload.text; reply.phase = "writing"; update();
         } else if (event === "actions") {
           const list = Array.isArray(payload) ? payload : payload?.actions || [];
-          run(() => runActions(list, reply, update));
+          run(() => runActions(list, reply, update, { listened: Boolean(listenReport) }));
         } else if (event === "patch") {
           run(() => {
-            const res = hooks.applyPatch(payload);
+            if (reply.prevV === undefined) reply.prevV = hooks.currentVersion?.() || null;
+            // The Focus Selection the model saw rides on the patch as a hard edit boundary (song_ir applyPatch).
+            const patch = !turnFocus ? payload : Array.isArray(payload) ? { ops: payload, _focus: turnFocus } : { ...payload, _focus: payload?._focus || turnFocus };
+            const res = hooks.applyPatch(patch);
             for (const b of res.badges || []) { const text = badgeText(b); if (text) reply.pills.push({ ok: true, text }); }
             for (const s of res.skipped || []) reply.pills.push({ ok: false, text: skipText(s) });
             if (res.v) reply.v = res.v;
@@ -490,6 +577,11 @@ export function createAssistant(hooks) {
               issues: payload.issues,
               ok: payload.ok,
               seconds: payload.seconds,
+              layer: payload.layer || "",
+              section: payload.section || "",
+              tier: payload.tier || "",
+              flags: payload.flags,
+              lufs: payload.lufs ?? (payload.kind === "ears" ? listenReport?.acoustic?.lufs_est ?? null : null),
             });
             update(true);
           }
@@ -512,11 +604,25 @@ export function createAssistant(hooks) {
       if (!isOpen()) unread = true;
       tile(); update(true);
     }
+    // A listen_and_improve action asked during this reply runs now that the stream is free.
+    if (queuedListen != null) { const goal = queuedListen; queuedListen = null; listenAndImprove(goal); }
   }
 
-  async function runActions(list, reply, update) {
+  // Actions the assistant runs itself. listen_and_improve renders and listens once the reply ends; a reply that already
+  // answered a listen report cannot queue another, so the loop always closes.
+  let queuedListen = null;
+  const ownActions = (ctx) => ({
+    listen_and_improve: ({ goal } = {}) => {
+      if (ctx.listened) return "";
+      queuedListen = String(goal || "");
+      return "Listening to the mix next";
+    },
+  });
+
+  async function runActions(list, reply, update, ctx = {}) {
+    const own = ownActions(ctx);
     for (const a of list) {
-      const fn = hooks.actions[a?.action] || DECONSTRUCT_ACTIONS[a?.action];
+      const fn = own[a?.action] || hooks.actions[a?.action] || DECONSTRUCT_ACTIONS[a?.action];
       if (!fn) { reply.pills.push({ ok: false, text: `Unknown action ${a?.action}` }); update(); continue; }
       try { const label = await fn(a); if (label) reply.pills.push({ ok: true, text: label }); }
       catch (e) { reply.pills.push({ ok: false, text: String(e.message || e) }); }
@@ -551,6 +657,7 @@ export function createAssistant(hooks) {
     b.innerHTML = on ? ICON.stop : ICON.send;
     $("vb-mic").disabled = on || Boolean(hum.busy) || Boolean(hum.rec) || voice.active;
     if ($("as-voice")) $("as-voice").disabled = on || Boolean(hum.busy) || Boolean(hum.rec);
+    if ($("as-listen")) $("as-listen").disabled = on || listening;
   }
   function autoSize() { input.style.height = "auto"; input.style.height = `${Math.min(160, input.scrollHeight + 2)}px`; }
 
@@ -983,8 +1090,97 @@ export function createAssistant(hooks) {
     else startVoice();
   }
 
+  // ---------- Focus Selection chip: what the Producer may edit, right above the input
+  let focusState = null;
+  const compose = document.querySelector(".as-compose");
+  const focusBar = $("as-focus-bar") || (() => {
+    const bar = el("div", "as-focus-bar");
+    bar.id = "as-focus-bar"; bar.hidden = true;
+    const box = compose?.querySelector(".vb-input");
+    if (box) box.before(bar); else compose?.append(bar);
+    return bar;
+  })();
+  const cleanFocus = (f) => (f && typeof f === "object" && f.layerId ? {
+    layerId: String(f.layerId), layerName: String(f.layerName || f.layerId),
+    ...(f.sectionId ? { sectionId: String(f.sectionId), sectionName: String(f.sectionName || f.sectionId) } : {}),
+  } : null);
+  function currentFocus() { return cleanFocus(hooks.getFocus?.()) || focusState; }
+  function renderFocusBar() {
+    if (!focusBar) return;
+    focusBar.replaceChildren();
+    focusBar.hidden = !focusState;
+    if (!focusState) return;
+    const label = `Focus: ${focusState.layerName}${focusState.sectionName ? ` · ${focusState.sectionName}` : ""}`;
+    const chip = el("span", "as-focus-chip");
+    chip.dataset.tip = "The Producer edits only this selection";
+    chip.dataset.tipPos = "top";
+    chip.append(el("i", "as-focus-dot"), el("span", "as-focus-text", label));
+    const clear = btn("as-focus-clear", "×", () => { hooks.clearFocus?.(); setFocus(null); input.focus(); });
+    clear.setAttribute("aria-label", "Clear focus");
+    clear.dataset.tip = "Clear focus";
+    clear.dataset.tipPos = "top";
+    chip.append(clear);
+    focusBar.append(chip);
+  }
+  function setFocus(f) { focusState = cleanFocus(f); renderFocusBar(); }
+  function syncFocus() { setFocus(hooks.getFocus?.() || null); }
+
+  // ---------- Listen & Improve: render the mix, let Earshot hear it, hand the report to the Producer
+  const listenBox = input.closest(".vb-input");
+  const listenBtn = $("as-listen") || (() => {
+    const b = btn("as-voice as-listen", "");
+    b.id = "as-listen";
+    b.setAttribute("aria-label", "Listen & improve mix");
+    b.dataset.tip = "Listen & improve mix";
+    b.dataset.tipPos = "top";
+    b.innerHTML = ICON.ear;
+    const mic = $("vb-mic");
+    if (mic && mic.parentNode === listenBox) mic.before(b); else listenBox?.append(b);
+    return b;
+  })();
+  let listening = false;
+  function renderListenUI() {
+    if (!listenBtn) return;
+    listenBtn.classList.toggle("busy", listening);
+    listenBtn.disabled = listening || Boolean(streaming);
+    listenBtn.innerHTML = listening ? ICON.spin : ICON.ear;
+    const tip = listening ? "Listening to the mix..." : "Listen & improve mix";
+    listenBtn.dataset.tip = tip;
+    listenBtn.setAttribute("aria-label", tip);
+  }
+  async function listenAndImprove(goal = "") {
+    if (streaming || listening) return null;
+    goal = String(goal || "").trim();
+    const lastUser = [...data.messages].reverse().find((m) => m.role === "user");
+    const ru = isRu(goal || lastUser?.content || "");
+    if (!hooks.renderMasterWav) { hooks.toast?.(ru ? "Нечем отрендерить микс" : "The mix renderer is not ready"); return null; }
+    listening = true; renderListenUI(); tile();
+    let result = null;
+    try {
+      const wav = await hooks.renderMasterWav();
+      const size = wav?.byteLength ?? wav?.size ?? 0;
+      if (!size) throw new Error(ru ? "Пока нечего слушать" : "Nothing to listen to yet");
+      const q = goal ? `?prompt=${encodeURIComponent(goal.slice(0, 300))}` : "";
+      const r = await fetch(`/api/vibe/listen${q}`, { method: "POST", headers: { "Content-Type": "audio/wav" }, body: wav });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || `Listening failed (HTTP ${r.status})`);
+      result = { tier: d.tier || null, acoustic: d.acoustic || null, semantic: d.semantic || null, prompt_summary: d.prompt_summary || "" };
+    } catch (e) {
+      hooks.toast?.(String(e.message || e));
+    } finally {
+      listening = false; renderListenUI(); tile();
+    }
+    if (!result) return null;
+    const ask = ru
+      ? (goal ? `Послушай микс и улучши: ${goal}` : "Послушай текущий микс и улучши его по отчёту")
+      : (goal ? `Listen to the mix and improve it: ${goal}` : "Listen to the current mix and improve it from the report");
+    await send(ask, { listenReport: result });
+    return result;
+  }
+
   // ---------- wiring
   $("vb-mic").onclick = startRecording;
+  if (listenBtn) listenBtn.onclick = () => listenAndImprove();
   if (voiceBtn) {
     voiceBtn.onpointerdown = (e) => {
       if (e.button !== 0) return;
@@ -1035,7 +1231,7 @@ export function createAssistant(hooks) {
 
   const stored = localStorage.getItem(OPEN_KEY);
   setOpen(stored == null ? true : stored === "1", { focus: false });
-  syncChatHeader(); setSending(false); render(); tile();
+  syncChatHeader(); setSending(false); render(); tile(); syncFocus();
 
   function setHint(text, greeting = null) {
     const next = String(text || "");
@@ -1057,7 +1253,7 @@ export function createAssistant(hooks) {
 
   return {
     send, note, setOpen, isOpen, setHint, focusInput, refreshChips: () => {}, startHum: startRecording, humFile: processHum, chooseFile: chooseDrop,
-    newChat, selectChat, renameChat, clearChat, deleteChat, syncProject, openChatPop,
+    newChat, selectChat, renameChat, clearChat, deleteChat, syncProject, openChatPop, listenAndImprove, setFocus, syncFocus,
     chatInfo: () => ({ currentId: data.id, currentTitle: data.title, total: store.chats.length }),
     listChats: () => store.chats.map((c) => ({ id: c.id, title: c.title, count: c.messages.length, active: c.id === data.id })),
     get messages() { return data.messages; },

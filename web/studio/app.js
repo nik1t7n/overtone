@@ -7,6 +7,7 @@ import { MELODY_MOODS } from "./presets.js";
 import { createVibe } from "./vibe.js";
 import { createAssistant } from "./assistant.js";
 import { buildUiManifest } from "./manifest.js";
+import { createOnboarding } from "./onboarding.js";
 import { encodeWav, isStandalone } from "./stems.js";
 import { meterBeats, totalBars, keyToAbc, isStem, isDrums } from "./song_ir.js";
 
@@ -590,6 +591,16 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (state.drawer) { closeDrawer(); return; }
     if (state.rollOpen && !typing(e.target) && !document.querySelector(":popover-open, dialog[open]")) { closeRoll(); return; }
+  }
+  // Spacebar while a sound picker is open: a short phrase on that sound in the song's own key and tempo.
+  if (e.code === "Space" && !e.repeat && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    if ($("inst-dialog")?.open && !e.target.closest?.("input, textarea, select")) {
+      e.preventDefault();
+      const v = rollModel.voices[roll?.activeVoice ?? 0];
+      vibe.previewInstrumentInContext(instPreviewId, { layerId: v?.vibeLayerId || null });
+      return;
+    }
+    if ($("fx-pop")?.matches(":popover-open") && !typing(e.target) && vibe.previewOpenLayer()) { e.preventDefault(); return; }
   }
   if (typing(e.target)) return;
   // Tab flips Before / vN without touching playback (only when this version has one before it).
@@ -1185,6 +1196,7 @@ vibe = createVibe({
   onProjectSwitch: (pid) => { renderProjects(); assistant?.syncProject(pid); },
   focusProducer: (prefix) => assistant.focusInput(prefix),
   showStudio: () => setStudioView("tracks"),
+  onFocusChange: (f) => assistant?.setFocus?.(f),
 });
 
 // ---------- Assistant: the global panel. It sees the whole studio and runs its actions.
@@ -1335,6 +1347,9 @@ const actions = {
     const f = String(format || "mp3").toLowerCase().replace(/^\./, "");
     if (f === "mid" || f === "midi") return vibe.act.exportMidi();
     if (f === "abc" || f === "score") return vibe.act.exportAbc();
+    if (f === "stems_zip" || f === "zip") return vibe.act.exportStemsZip();
+    if (f === "loop_wav" || f === "loop") return vibe.act.exportSeamlessLoop();
+    if (f === "als" || f === "ableton") return vibe.act.exportAbletonAls();
     if (!["wav", "mp3", "m4a", "flac", "mp4"].includes(f)) throw new Error(`Unsupported export format "${format}"`);
     const opts = {};
     if (ratio && ["16:9", "1:1", "9:16"].includes(String(ratio))) opts.ratio = String(ratio);
@@ -1344,6 +1359,27 @@ const actions = {
     return vibe.lastExport ? `Exported ${vibe.lastExport.name}${extra}` : `Exported ${f.toUpperCase()}${extra}`;
   },
   export_master: () => vibe.act.exportMaster(),
+  // v0.5 Producer parity: FX chains, Atmosphere, Mutate, Ear-Candy, Listen & Improve, taste pins, Focus Selection.
+  apply_fx_chain: ({ layer, chain, scope = "all" } = {}) => vibe.act.applyFxChain(layer, chain, scope),
+  set_atmosphere: ({ x, y, tension, scatter, diffuse, orbit } = {}) => vibe.act.setAtmosphere({ x, y, tension, scatter, diffuse, orbit }),
+  mutate_song: ({ scope = "variation" } = {}) => vibe.act.mutateSong(scope),
+  add_ear_candy: ({ id, section, atBar, duration, volume } = {}) => vibe.act.addEarCandy({ id, section, atBar, duration, volume }),
+  listen_and_improve: async ({ goal = "" } = {}) => {
+    if (!assistant?.listenAndImprove) throw new Error("Listening is not available");
+    // The listen pass sends its own follow-up turn, so this action only starts it.
+    setTimeout(() => assistant.listenAndImprove(goal), 0);
+    return goal ? `Listening to the mix for: ${String(goal).slice(0, 80)}` : "Listening to the mix";
+  },
+  pin_reference_role: async ({ role, title, note, unpin = false } = {}) => {
+    if (!role) throw new Error("Give the role this reference guides");
+    const ref = { ...(title ? { title: String(title) } : {}), ...(note ? { notes: String(note) } : {}) };
+    const r = await fetch("/api/taste/pin", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ role, ref, unpin: unpin === true }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || `Pin failed (HTTP ${r.status})`);
+    const what = [role, title].filter(Boolean).join(": ");
+    return unpin === true ? `Unpinned ${what}` : `Pinned ${what}`;
+  },
+  set_focus: ({ layer, section, clear } = {}) => vibe.act.setFocus({ layer, section, clear: clear === true }),
   export_midi: () => vibe.act.exportMidi(),
   export_abc: () => vibe.act.exportAbc(),
   manage_project: ({ op = "new", project, title } = {}) => {
@@ -1400,6 +1436,7 @@ const actions = {
     if (kind === "mute" || kind === "unmute") return vibe.act.setLayer(layer, { muted: kind === "mute" });
     throw new Error(`Unknown mix op "${op}"`);
   },
+  start_onboarding: ({ step } = {}) => { onboarding.start(Number.isFinite(+step) ? +step : 0); return "Started Studio Tour"; },
   set_ui: ({ mode, view, leftSidebar, rightSidebar, theme } = {}) => {
     const done = [];
     if (mode === "vibe" || mode === "studio") { setMode(mode); done.push(`${mode} mode`); }
@@ -1488,6 +1525,17 @@ const actions = {
   },
 };
 
+// ---------- mascot onboarding tour (first visit, the sidebar mascot button, or the start_onboarding action)
+const onboarding = createOnboarding({
+  ensureStarter: () => { if (!vibe.ir.layers.length) { vibe.loadStarter("kino-midnight"); vibe.act.stop(); } },
+  openProducer: () => assistant.setOpen(true, { focus: false }),
+  openSoundLab: () => vibe.openSoundLab(),
+  closePopovers: () => { for (const p of document.querySelectorAll(":popover-open:not(.ob-root)")) try { p.hidePopover(); } catch {} },
+  getMode: () => state.mode,
+  setMode: (m) => setMode(m),
+});
+for (const id of ["tour-btn", "tour-rail"]) if ($(id)) $(id).onclick = () => onboarding.start(0);
+
 assistant = createAssistant({
   context: appContext,
   song: () => vibe.ir,
@@ -1503,6 +1551,12 @@ assistant = createAssistant({
   checkout: (v) => { try { vibe.act.checkout(v); } catch (e) { toast(e.message); } },
   toast,
   legacyChat: () => vibe.history.chat,
+  getFocus: () => vibe.getFocus(),
+  clearFocus: () => vibe.clearFocus(),
+  currentVersion: () => vibe.versionsInfo().current,
+  discardVersion: (prevV, curV) => vibe.discardVersion(prevV, curV),
+  // The ears get the opening 45 s as WAV bytes (the assistant posts them as the request body).
+  renderMasterWav: async () => (await vibe.renderMasterWav({ maxSeconds: 45 })).wavBytes,
   onResize: () => requestAnimationFrame(() => { vibe.redraw(); roll?.layout(); }),
 });
 
@@ -1580,6 +1634,7 @@ window.addEventListener("popstate", () => {
   vibe.refreshSoundFont();
   state.hydrating = false;
   syncUrl();
+  onboarding.autoStart();
 
   await vibe.refreshCaps(true);
   if (state.standalone) { standaloneLibrary(); return; }

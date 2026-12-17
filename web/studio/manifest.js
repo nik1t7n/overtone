@@ -1,6 +1,8 @@
 // Single source of truth for Overtone's live UI capabilities & action parity.
 // Keeps the Producer agent 100% synchronized with every UI feature, export format, project, version, and chat
 // in ~160 tokens - zero stale hardcoded UI descriptions in prompts.
+import { FX_CHAINS } from "./fx_chains.js";
+import { EAR_CANDY_CATALOG } from "./ear_candy.js";
 
 // Studio racks the Producer can drive with set_drum_piece, set_layer_fx and set_synth_patch.
 const DRUM_RACK = Object.freeze({ voices: 10, kits: 12, features: ["step_sequencer", "per_piece_sculpt", "mix_and_match_kits", "custom_oneshot_drop", "ratchet_rolls", "hihat_choke"] });
@@ -22,6 +24,8 @@ export function buildUiManifest({
   hasDraft = false,
   deconstructActive = false,
   xray = null,
+  focus = null,
+  atmosphere = null,
 } = {}) {
   const ffmpeg = caps?.export?.ffmpeg !== false;
   const formats = [];
@@ -31,6 +35,9 @@ export function buildUiManifest({
     if (ffmpeg) formats.push("m4a", "flac");
   }
   if (hasDraft) formats.push("mid", "abc");
+  // Pro exports: per-layer stems in a zip and a seamless loop from any render, an Ableton set from the notes.
+  if (hasAudio || hasDraft) formats.push("stems_zip", "loop_wav");
+  if (hasDraft) formats.push("als");
 
   const ui = {
     mode,
@@ -75,6 +82,11 @@ export function buildUiManifest({
     fxRack: FX_RACK,
     synthPlugin: SYNTH_PLUGIN,
     deconstruct: deconstructManifest({ caps, deconstructActive, xray }),
+    deconstructLite: true,
+    fxChainsCount: FX_CHAINS.length,
+    earCandyCount: EAR_CANDY_CATALOG.length,
+    focus: focusManifest(focus),
+    atmosphere: atmosphereManifest(atmosphere),
   };
   return ui;
 }
@@ -88,4 +100,25 @@ export function deconstructManifest({ caps = {}, deconstructActive = false, xray
     hasXray: Boolean(xray),
     dnaSavedId: xray?.dnaSavedId || null,
   };
+}
+
+// The Focus Selection the user pinned (edits stay inside it), or null.
+export function focusManifest(focus) {
+  if (!focus || typeof focus !== "object" || !focus.layerId) return null;
+  return {
+    layerId: String(focus.layerId),
+    ...(focus.layerName ? { layerName: String(focus.layerName) } : {}),
+    ...(focus.sectionId ? { sectionId: String(focus.sectionId) } : {}),
+    ...(focus.sectionName ? { sectionName: String(focus.sectionName) } : {}),
+  };
+}
+
+// Where the song sits on the Atmosphere pad, rounded to two places, or null.
+export function atmosphereManifest(atmo) {
+  if (!atmo || typeof atmo !== "object") return null;
+  const r = (v) => (Number.isFinite(+v) ? Math.round(+v * 100) / 100 : null);
+  const out = {};
+  for (const k of ["x", "y", "tension", "scatter", "diffuse"]) if (r(atmo[k]) != null) out[k] = r(atmo[k]);
+  if (atmo.orbit) out.orbit = typeof atmo.orbit === "string" ? atmo.orbit : atmo.orbit.mode || null;
+  return Object.keys(out).length ? out : null;
 }
