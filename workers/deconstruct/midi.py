@@ -326,6 +326,19 @@ def split_mix_notes(raw):
     return out
 
 
+def _apply_audio_feedback(stem_name, raw_notes, wav_path, bpm):
+    """Run audio-feedback MIDI refinement when wav_path is a readable WAV stem."""
+    if not raw_notes or not wav_path or not Path(wav_path).is_file():
+        return raw_notes, None
+    try:
+        from .audio_feedback import refine_stem_notes
+        refined = refine_stem_notes(raw_notes, wav_path, bpm, is_drums=(stem_name == "drums"))
+        return refined["notes"], refined["metrics"]
+    except (OSError, ValueError) as e:
+        log(f"midi: audio-feedback skipped for {stem_name} ({e})")
+        return raw_notes, None
+
+
 def transcribe_layers(stem_wavs, stems_meta, bpm, offset, subdiv=4, device=None, mix_wav=None, on_stem=None):
     """YourMT3+ on the active stems (or the mix) -> Song IR layers. Raises on any failure; run() decides what follows."""
     stem_wavs = {k: v for k, v in (stem_wavs or {}).items() if v and Path(v).is_file()}
@@ -333,6 +346,7 @@ def transcribe_layers(stem_wavs, stems_meta, bpm, offset, subdiv=4, device=None,
     skipped = [n for n in TRANSCRIBE_ORDER if n in stem_wavs and n not in targets]
     device = pick_device(device)
     model = None
+    refinement = {}
     try:
         model, exp_id = load_yourmt3(device)
         layers = []
@@ -341,6 +355,9 @@ def transcribe_layers(stem_wavs, stems_meta, bpm, offset, subdiv=4, device=None,
                 if on_stem:
                     on_stem(name, i, len(targets))
                 raw = transcribe(model, stem_wavs[name], device)
+                raw, metrics = _apply_audio_feedback(name, raw, stem_wavs[name], bpm)
+                if metrics is not None:
+                    refinement[name] = metrics
                 layer = build_layer(name, raw, bpm, offset, subdiv, velocity_of=loudness_velocity(stem_wavs[name]))
                 if layer["notes"] or layer["drumHits"]:
                     layers.append(layer)
@@ -352,13 +369,16 @@ def transcribe_layers(stem_wavs, stems_meta, bpm, offset, subdiv=4, device=None,
             vel = loudness_velocity(mix_wav)
             for name in TRANSCRIBE_ORDER:
                 if by_stem.get(name):
-                    layer = build_layer(name, by_stem[name], bpm, offset, subdiv, velocity_of=vel)
+                    raw_part, metrics = _apply_audio_feedback(name, by_stem[name], mix_wav, bpm)
+                    if metrics is not None:
+                        refinement[name] = metrics
+                    layer = build_layer(name, raw_part, bpm, offset, subdiv, velocity_of=vel)
                     if layer["notes"] or layer["drumHits"]:
                         layers.append(layer)
     finally:
         del model
         free_torch_memory()
-    return {"model": exp_id, "device": device, "layers": layers, "skipped_stems": skipped}
+    return {"model": exp_id, "device": device, "layers": layers, "skipped_stems": skipped, "refinement": refinement}
 
 
 # ---------------------------------------------------------------------------------------- isolated YourMT3 env
@@ -458,7 +478,8 @@ def run(stem_wavs, stems_meta, structure, backend="yourmt3", device=None, allow_
         if isinstance(e, ImportError):
             reason = f"YourMT3 dependencies are missing in this Python ({e}). Run `make setup-deconstruct`."
         return _fallback_or_raise(reason, allow, chords_by_bar, bpm, offset, e)
-    return {"backend": "yourmt3", **out, "env": "isolated" if python else "in-process", "grid": f"1/{subdiv * 4}",
+    return {"backend": "yourmt3", **out, "refinement": out.get("refinement") or {},
+            "env": "isolated" if python else "in-process", "grid": f"1/{subdiv * 4}",
             "fallback": None, "elapsed_sec": round(time.time() - t0, 2)}
 
 

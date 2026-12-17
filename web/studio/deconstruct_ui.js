@@ -5,6 +5,7 @@
 import { startDeconstruct, pollDeconstructJob, cancelDeconstructJob, fetchDeconstructXray, saveDnaToLibrary } from "./stems.js";
 import { buildDeconstructedSong } from "./song_ir.js";
 import { deconstructManifest } from "./manifest.js";
+import { deconstructAudioInBrowser, LABEL_DSP } from "./browser_stems.js";
 
 export const MAX_UPLOAD_BYTES = 80 * 1024 * 1024;
 export const AUDIO_EXTENSIONS = ["mp3", "wav", "flac", "ogg", "m4a", "aiff", "aif"];
@@ -26,6 +27,25 @@ const BACKENDS = {
   ffmpeg: "ffmpeg", "bs-roformer": "BS-RoFormer", demucs: "Demucs", allin1: "All-In-One", librosa: "librosa",
   chroma: "Chroma", yourmt3: "YourMT3+", "music-flamingo": "Music Flamingo", off: "Off",
 };
+// Local Browser Lite: the same sheet, four stems split in this tab. Each browser step maps onto the sheet's stages;
+// MIDI never runs locally, and the listener is the browser's own short report.
+const LITE_LABELS = { stems: "4 Stems", listener: "X-Ray Report" };
+const LITE_BACKENDS = { decode: "Web Audio", stems: LABEL_DSP, structure: "Browser DSP", chords: "Browser Chroma", listener: "Browser Local Lite" };
+const LITE_FLOW = { decode: ["decode"], structure: ["structure", "chords"], stems: ["stems"], encode: ["listener"] };
+export function liteStages(stage, done = false) {
+  const order = ["decode", "structure", "stems", "encode"];
+  const at = done ? order.length : Math.max(0, order.indexOf(stage));
+  const status = {};
+  order.forEach((k, i) => { for (const id of LITE_FLOW[k]) status[id] = i < at ? "done" : i === at ? "running" : "pending"; });
+  return STAGES.map((s) => ({ id: s.id, status: s.id === "midi" ? "skipped" : status[s.id] || "pending", backend: s.id === "midi" ? "off" : LITE_BACKENDS[s.id] }));
+}
+// What the sidecar would have run, per stage, so the X-Ray says plainly what ran here instead.
+const LITE_FALLBACKS = [
+  { stage: "stems", from: "bs-roformer", reason: "Split locally in the browser (Local Lite): 4 stems from DSP band and mid/side separation" },
+  { stage: "structure", from: "allin1", to: "Browser DSP", reason: "Tempo and sections from onset flux in the browser" },
+  { stage: "chords", from: "chroma", to: "Browser Chroma", reason: "Key from a browser chroma profile; no per-section chord map" },
+  { stage: "midi", from: "yourmt3", to: "off", reason: "MIDI transcription needs the local audio sidecar" },
+];
 export const backendLabel = (b) => BACKENDS[String(b || "").toLowerCase()] || String(b || "");
 
 // Shared between modules that cannot import each other's instances: Vibe registers the controller, the assistant
@@ -79,6 +99,7 @@ export function createDeconstructController(ctx) {
   let cancelArmed = 0;
   let dropHideTimer = 0;
   let savingDna = false;
+  let pendingFile = null; // a dropped file waiting while the setup hint offers Local Lite
 
   const active = () => Boolean(job && ["upload", "running", "finishing"].includes(job.phase));
   const changed = () => { try { ctx.onStateChange?.(); } catch {} };
@@ -89,6 +110,8 @@ export function createDeconstructController(ctx) {
     const input = el("input"); input.type = "file"; input.hidden = true;
     input.accept = `${AUDIO_EXTENSIONS.map((x) => `.${x}`).join(",")},audio/*`;
     input.onchange = () => { const f = input.files?.[0]; input.value = ""; if (f) start(f); };
+    const liteInput = el("input"); liteInput.type = "file"; liteInput.hidden = true; liteInput.accept = input.accept;
+    liteInput.onchange = () => { const f = liteInput.files?.[0]; liteInput.value = ""; if (f) startLocalLite(f); };
 
     const drop = el("div", "dec-drop-overlay"); drop.hidden = true;
     const dropCard = el("div", "dec-drop-card");
@@ -96,7 +119,9 @@ export function createDeconstructController(ctx) {
     const dropActs = el("div", "dec-drop-acts");
     const dropPick = button("btn dec-drop-pick", "Choose file", () => { hideDrop(); input.click(); });
     const dropClose = button("dec-icon", "", () => hideDrop()); dropClose.innerHTML = ICON.cross; dropClose.setAttribute("aria-label", "Close");
-    dropActs.append(dropPick, dropClose);
+    const dropLite = button("btn ghost dec-drop-lite", "Local Lite (no GPU)", () => { hideDrop(); liteInput.click(); });
+    dropLite.dataset.tip = "Split into 4 stems right in this browser";
+    dropActs.append(dropPick, dropLite, dropClose);
     dropCard.append(waveBars(9, "dec-wave dec-wave-lg"), dropText, dropActs);
     drop.append(dropCard);
     drop.addEventListener("click", (e) => { if (e.target === drop) hideDrop(); });
@@ -118,7 +143,7 @@ export function createDeconstructController(ctx) {
       const pill = el("span", "dec-backend"); pill.hidden = true;
       const time = el("span", "dec-stage-time");
       li.append(dot, label, pill, time);
-      list.append(li); rows.set(s.id, { li, dot, pill, time });
+      list.append(li); rows.set(s.id, { li, dot, label, pill, time });
     }
     const fallbacks = el("div", "dec-fallbacks"); fallbacks.hidden = true;
     const foot = el("div", "dec-foot");
@@ -139,14 +164,20 @@ export function createDeconstructController(ctx) {
     });
     copy.innerHTML = ICON.copy; copy.setAttribute("aria-label", "Copy command"); copy.dataset.tip = "Copy";
     const codeRow = el("div", "dec-code-row"); codeRow.append(code, copy);
-    setup.append(el("div", "dec-setup-title", "Deconstruct runs on the local audio sidecar"), codeRow);
+    const lite = button("btn primary dec-setup-lite", "Deconstruct locally in browser (Lite)", () => {
+      try { setup.hidePopover(); } catch {}
+      const f = pendingFile; pendingFile = null;
+      if (f) startLocalLite(f); else liteInput.click();
+    });
+    lite.dataset.tip = "4 stems, tempo and key in this browser. No MIDI";
+    setup.append(el("div", "dec-setup-title", "Deconstruct runs on the local audio sidecar"), codeRow, lite);
     setup.addEventListener("toggle", (e) => { if (e.newState === "closed") document.querySelectorAll("[data-dec-anchor]").forEach((a) => { a.removeAttribute("data-dec-anchor"); a.removeAttribute("aria-expanded"); }); });
 
     const xray = el("dialog", "dec-xray-sheet");
     xray.addEventListener("click", (e) => { if (e.target === xray) xray.close(); });
 
-    document.body.append(input, drop, sheet, pill, setup, xray);
-    dom = { input, drop, dropText, dropPick, dropActs, sheet, wave, title, clock, bar, fill, rows, fallbacks, msg, cancel, pill, pillText, pillClock, setup, xray };
+    document.body.append(input, liteInput, drop, sheet, pill, setup, xray);
+    dom = { input, liteInput, drop, dropText, dropPick, dropActs, sheet, wave, title, clock, bar, fill, rows, fallbacks, msg, cancel, pill, pillText, pillClock, setup, xray };
     return dom;
   }
 
@@ -214,7 +245,7 @@ export function createDeconstructController(ctx) {
     if (problem) { ctx.toast?.(problem); return false; }
     // Claim the single flight lock before anything async.
     job = { id: null, title: titleOf(file.name), fileName: file.name, startedAt: Date.now(), phase: "upload", progress: null, stems: null, error: null, failures: 0 };
-    if (!(await available())) { job = null; showSetup(anchor || document.querySelector(".vv-dec")); changed(); return false; }
+    if (!(await available())) { job = null; pendingFile = file; showSetup(anchor || document.querySelector(".vv-dec")); changed(); return false; }
     openSheet();
     render();
     try {
@@ -227,6 +258,50 @@ export function createDeconstructController(ctx) {
       return true;
     } catch (e) {
       fail(String(e?.message || e));
+      return false;
+    }
+  }
+
+  // Local Browser Lite, only ever started by an explicit click: decode in Web Audio, split 4 stems in this tab and
+  // open them as a new project whose X-Ray names every browser model and every stage the sidecar did not run.
+  async function startLocalLite(file) {
+    if (active()) { setCollapsed(false); flash(); ctx.toast?.("Deconstruct in progress"); return false; }
+    const problem = audioFileProblem(file);
+    if (problem) { ctx.toast?.(problem); return false; }
+    pendingFile = null;
+    const run = { id: null, local: true, title: titleOf(file.name), fileName: file.name, startedAt: Date.now(), phase: "running", labels: LITE_LABELS,
+      progress: { pct: 1, stages: liteStages("decode"), message: "Decoding audio in the browser" }, stems: null, error: null, failures: 0 };
+    job = run;
+    openSheet(); render();
+    const live = () => job === run && run.phase === "running";
+    try {
+      const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
+      if (!AC) throw new Error("This browser cannot decode audio");
+      const ac = new AC();
+      let audio;
+      try { audio = await ac.decodeAudioData(await file.arrayBuffer()); } finally { ac.close?.().catch?.(() => {}); }
+      if (!live()) return false;
+      const r = await deconstructAudioInBrowser(audio, file.name, ({ pct, stage, message } = {}) => {
+        if (!live()) return;
+        run.progress = { pct: Number.isFinite(+pct) ? +pct : run.progress.pct, stages: liteStages(stage, stage === "done"), message: message || run.progress.message };
+        render();
+      });
+      if (!live()) return false;
+      const label = r.label || LABEL_DSP;
+      const fallbacks = [...LITE_FALLBACKS.map((f) => ({ ...f, to: f.to || label })), ...(r.xray?.fallbacks || [])];
+      const xray = { ...r.xray, title: r.xray?.title || run.title, models_used: { ...(r.xray?.models_used || {}), stems: label, structure: "Browser DSP", chords: "Browser Chroma", midi: "off" }, fallbacks };
+      const entries = Object.values(r.stems || {}).map((st) => ({ name: st.name, url: st.url, peak_db: st.peakDb, rms_db: st.rmsDb, active_ratio: st.activeRatio }));
+      if (!entries.some((e) => e.url)) throw new Error("The browser could not create playable stems");
+      const song = buildDeconstructedSong(xray, entries, { jobId: r.xray?.jobId || "" });
+      run.phase = "done";
+      run.progress = { pct: 100, stages: liteStages("done", true), fallbacks: song.xray?.fallbacks || fallbacks, message: `Ready (${label})` };
+      await ctx.openSong(song, `Deconstructed ${song.title} locally (${label})`);
+      ctx.warmStems?.(song.layers.filter((l) => l.sourceMode === "stem" && !l.muted).map((l) => l.stemUrl));
+      render(); stopClock(); changed();
+      ctx.toast?.(`Opened "${song.title}" from Local Lite`);
+      return true;
+    } catch (e) {
+      if (job === run) fail(`Local Lite failed: ${String(e?.message || e)}`);
       return false;
     }
   }
@@ -380,7 +455,7 @@ export function createDeconstructController(ctx) {
 
   function stageList() {
     const given = Array.isArray(job?.progress?.stages) ? job.progress.stages : [];
-    return STAGES.map((s) => ({ ...s, ...(given.find((g) => g?.id === s.id) || {}), label: s.label }));
+    return STAGES.map((s) => ({ ...s, ...(given.find((g) => g?.id === s.id) || {}), label: job?.labels?.[s.id] || s.label }));
   }
 
   function render() {
@@ -402,6 +477,7 @@ export function createDeconstructController(ctx) {
       if (phase === "error" && job.errorStage === s.id) status = "error";
       if (phase === "done" && status !== "skipped" && status !== "error") status = "done";
       row.li.dataset.status = status;
+      if (row.label.textContent !== s.label) row.label.textContent = s.label;
       row.dot.innerHTML = status === "done" ? ICON.check : status === "error" ? ICON.cross : "";
       const be = backendLabel(s.backend);
       row.pill.hidden = !be || status === "skipped";
@@ -634,7 +710,8 @@ export function createDeconstructController(ctx) {
   }
 
   const controller = {
-    start, cancel, openPicker, openXray, saveCurrentDna, resume, mountHeader, syncHeader,
+    start, startLocalLite, cancel, openPicker, openXray, saveCurrentDna, resume, mountHeader, syncHeader,
+    pickLocalLite: () => { ensureDom().liteInput.click(); return "Opened Local Lite"; },
     isActive: active,
     get job() { return job ? { id: job.id, title: job.title, phase: job.phase, pct: job.progress?.pct ?? null } : null; },
     manifest: () => deconstructManifest({ caps: ctx.getCaps?.() || {}, deconstructActive: active(), xray: ctx.getSong?.()?.xray || null }),
