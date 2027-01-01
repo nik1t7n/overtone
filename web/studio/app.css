@@ -620,6 +620,10 @@ input[type="range"].vb-vol::-moz-range-thumb { width: 10px; height: 10px; border
 .as-pill.as-ver { line-height: 24px; color: var(--ink); background: none; box-shadow: inset 0 0 0 1px var(--line); cursor: pointer; }
 .as-pill.as-ver:hover { box-shadow: inset 0 0 0 1px var(--text3); }
 .as-error { font-size: 12.5px; color: var(--danger); }
+#as-model:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+#as-model input { flex: 1 1 100px; min-width: 0; color: var(--ink); background: var(--surface); border: 1px solid var(--line); padding: 5px; border-radius: 6px; }
+#as-model button { font-size: inherit; text-decoration: underline; }
+#as-model [role="status"]:not(:empty) { width: 100%; }
 .as-compose { flex: none; padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 8px; }
 .as-panel.drop .vb-input { border-color: var(--ink); border-style: dashed; }
 .as-head [data-tip]::after { right: 0; }

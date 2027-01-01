@@ -197,6 +197,13 @@
       </header>
       <div class="as-log" id="as-log" aria-live="polite"></div>
       <div class="as-compose">
+        <div id="as-model" hidden>
+          <label for="as-model-id"></label>
+          <input id="as-model-id" list="as-model-list" aria-label="Producer model" autocomplete="off" spellcheck="false" title="Clear to follow the server default">
+          <datalist id="as-model-list"></datalist>
+          <button type="button" hidden>List models</button>
+          <span role="status"></span>
+        </div>
         <div class="vb-rec" id="vb-rec" hidden></div>
         <div class="vb-input">
           <textarea id="as-input" rows="1" spellcheck="false" placeholder="Ask anything or describe a vibe..."></textarea>

@@ -414,6 +414,49 @@ class StudioStandaloneTest(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertEqual(json.loads(data)["mode"], "standalone")
 
+    def test_producer_model_is_per_request_and_server_pins_win(self):
+        cfg = {"OVERTONE_LLM_PROVIDER": "openai", "OPENAI_BASE_URL": "http://localhost:9000/v1"}
+        choice = {"provider": "openai", "model": "org/chat:small", "OPENAI_BASE_URL": "ignored"}
+        body = json.dumps({"producerModel": choice}).encode()
+        with mock.patch.dict(os.environ, cfg, clear=True), mock.patch.object(
+                studio_server.llm, "stream_chat", return_value=iter(["ok"])) as stream:
+            status, _, data = self.request("POST", "/api/vibe/chat", body=body)
+            self.assertEqual(status, 200)
+            self.assertIn(b"org/chat:small", data)
+            self.assertEqual(stream.call_args.args[2], {"OVERTONE_LLM_MODEL": "org/chat:small"})
+            self.assertNotIn("OVERTONE_LLM_MODEL", os.environ)
+            os.environ["OVERTONE_LLM_MODEL"] = "pinned"
+            self.assertTrue(llm.provider_info()["modelLocked"])
+            self.assertEqual(self.request("POST", "/api/vibe/chat", body=body)[0], 400)
+            stream.assert_called_once()
+
+    def test_producer_rejects_stale_or_invalid_choice(self):
+        with mock.patch.dict(os.environ, {"OPENAI_BASE_URL": "http://localhost:9000/v1"}, clear=True):
+            for choice in ([], {"provider": "openai", "model": "--help"},
+                           {"provider": "openai", "model": 5}, {"provider": "codex-cli", "model": "other"}):
+                body = json.dumps({"producerModel": choice}).encode()
+                self.assertEqual(self.request("POST", "/api/vibe/chat", body=body)[0], 400)
+
+    def test_model_list_preserves_gateway_path_and_handles_missing_route(self):
+        from io import BytesIO
+        cfg = {"OVERTONE_LLM_PROVIDER": "openai", "OPENAI_BASE_URL": "https://gateway.example/v1/",
+               "OPENAI_API_KEY": "dummy"}
+        response = BytesIO(b'{"data":[{"id":"beta"},null,{"id":"a"},{"id":"beta"}]}')
+        with mock.patch.dict(os.environ, cfg, clear=True), mock.patch.object(
+                llm.urllib.request, "urlopen", return_value=response) as send:
+            models = llm.openai_models()
+            self.assertEqual(models, ["a", "beta"])
+            req = send.call_args.args[0]
+            self.assertEqual(req.full_url, "https://gateway.example/v1/models")
+            self.assertEqual(req.get_header("Authorization"), "Bearer dummy")
+            self.assertNotIn("Authorization", req.headers)
+            send.side_effect = OSError("offline")
+            with self.assertRaises(llm.LLMError):
+                llm.openai_models()
+            os.environ["OVERTONE_LLM_MODEL"] = "pinned"
+            self.assertEqual(llm.openai_models(), [])
+            self.assertEqual(send.call_count, 2)
+
     def test_chat_streams_sse(self):
         reply = 'Here you go.\n```song-patch\n{"message":"tempo","ops":[{"op":"set_meta","bpm":96}]}\n```'
         with mock.patch.object(studio_server.llm, "stream_chat", lambda s, u, cfg=None: iter([reply[:20], reply[20:]])):
