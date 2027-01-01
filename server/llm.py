@@ -98,8 +98,50 @@ def provider_info(cfg=None):
     if provider == "openai" and ready:
         base = _get(cfg, "OPENAI_BASE_URL", OPENAI_DEFAULT_BASE)
         ready = bool(_get(cfg, "OPENAI_API_KEY")) or _is_local_url(base) or base != OPENAI_DEFAULT_BASE
-    return {"provider": provider, "model": _model(provider, cfg) if provider else None, "ready": ready,
+    info = {"provider": provider, "model": _model(provider, cfg) if provider else None, "ready": ready,
             "available": avail}
+    if _get(None, "OVERTONE_LLM_MODEL"):
+        info["modelLocked"] = True
+    return info
+
+
+def producer_config(req):
+    """Accept only a model choice for the current provider, never client credentials or URLs."""
+    choice = req.get("producerModel")
+    if choice is None:
+        return None
+    info = provider_info()
+    if not isinstance(choice, dict) or not info["ready"] or choice.get("provider") != info["provider"]:
+        raise ValueError("Producer provider changed. Reload to choose a model.")
+    if info.get("modelLocked"):
+        raise ValueError("The server now sets the Producer model. Reload to continue.")
+    model = choice.get("model")
+    if (not isinstance(model, str) or not model.strip() or model.strip().startswith("-")
+            or any(ord(c) < 32 for c in model)):
+        raise ValueError("Invalid Producer model")
+    return {"OVERTONE_LLM_MODEL": model.strip()}
+
+
+def openai_models():
+    """List only on request. Never send a configured key on to a redirect target."""
+    info = provider_info()
+    if info["provider"] != "openai" or not info["ready"] or info.get("modelLocked"):
+        return []
+    base = _get(None, "OPENAI_BASE_URL", OPENAI_DEFAULT_BASE).rstrip("/")
+    request = urllib.request.Request(base + "/models", headers={"Accept": "application/json"})
+    key = _get(None, "OPENAI_API_KEY")
+    if key:
+        request.add_unredirected_header("Authorization", "Bearer " + key)
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            payload = json.load(response)
+    except (OSError, ValueError) as exc:
+        raise LLMError("Model list unavailable. Enter a model ID instead.") from exc
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return sorted({row["id"] for row in rows if isinstance(row, dict)
+                   and isinstance(row.get("id"), str) and row["id"].strip()})
 
 
 # ---------------------------------------------------------------- stream parsers (pure, unit tested)

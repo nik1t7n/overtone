@@ -136,7 +136,16 @@ make run       # Terminal 2: Overtone Studio UI + AI Producer (:23765)
 | **Claude CLI** | `OVERTONE_LLM_PROVIDER=claude-cli` (uses `claude` in `PATH`, unlocks native Voice `⌘D`) | CLI default |
 | **Codex CLI** | `OVERTONE_LLM_PROVIDER=codex-cli` (uses `codex` in `PATH`) | CLI default |
 
-Override any model via `OVERTONE_LLM_MODEL`. If `OVERTONE_LLM_PROVIDER` is unset, Overtone auto-detects the first configured provider.
+Producer shows the active provider above the message box. Enter a model ID there to change the next request without restarting Studio. The browser remembers it per provider. Clear it to use the default. A server setting of `OVERTONE_LLM_MODEL` takes precedence and locks the field. If `OVERTONE_LLM_PROVIDER` is unset, Overtone auto-detects the first configured provider.
+
+For an OpenAI-compatible server, **List models** requests its catalog only when clicked. Choose a streaming chat model. If the server has no catalog, type the ID directly.
+
+| Example | Server `OPENAI_BASE_URL` | Producer model |
+| --- | --- | --- |
+| Ollama | `http://localhost:11434/v1` | Your installed chat model |
+| Deftrouter | `https://api.deftrouter.com/v1` | `openai-gpt-5-4-mini` |
+
+Set `OVERTONE_LLM_PROVIDER=openai` for these examples. Keep any required `OPENAI_API_KEY` on the server. After changing gateways, check the saved model ID before sending a message. Hosted services receive the chat and project context and may charge for requests.
 
 ## Progressive Audio Tiers
 

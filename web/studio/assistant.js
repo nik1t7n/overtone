@@ -1,5 +1,7 @@
 // The Assistant: one app-level panel and rail (open with ⌘J), the streaming chat with the Opus producer, the action
 // dispatcher that runs its ```studio-actions on any tab, the song-patch hand-off to Vibe, and the hum recorder.
+import { setupProducerModel } from "./producer_model.js";
+import { stemCapabilities } from "./stems.js";
 import { HumRecorder, HUM_MAX_SECONDS, prepareHum, transcribeHum, scoreToMelody } from "./hum.js";
 import { fromABC } from "./abc.js";
 import { renderMarkdown } from "./markdown.js";
@@ -78,6 +80,7 @@ const ICON = {
 // currentVersion() (the version before a patch), discardVersion(prevV, v), renderMasterWav() (the mix as WAV bytes).
 export function createAssistant(hooks) {
   const app = document.querySelector(".app");
+  const picker = setupProducerModel($("as-model"), stemCapabilities());
   const log = $("as-log"), input = $("as-input");
   let store = loadStore();
   let data = activeChat();
@@ -545,10 +548,12 @@ export function createAssistant(hooks) {
         .finally(() => { pendingOps = Math.max(0, pendingOps - 1); update(true); });
     };
     try {
+      const producerModel = (await picker)?.();
       const r = await fetch("/api/vibe/chat", {
         method: "POST", headers: { "Content-Type": "application/json" }, signal: ctrl.signal,
-        body: JSON.stringify({ messages: apiMessages(), songIr: hooks.song(), catalog: hooks.catalog(), context: withDeconstruct(hooks.context()), focus: turnFocus, listenReport }),
+        body: JSON.stringify({ producerModel, messages: apiMessages(), songIr: hooks.song(), catalog: hooks.catalog(), context: withDeconstruct(hooks.context()), focus: turnFocus, listenReport }),
       });
+      if (r.status === 400) throw new Error((await r.json()).error);
       if (!r.ok || !r.body) throw new Error(`Assistant unavailable (HTTP ${r.status})`);
       await readSse(r.body, (event, payload) => {
         if (event === "delta") {

@@ -627,6 +627,12 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
                 if path == "/api/vibe/capabilities":
                     self._send_json(200, capabilities(self.settings))
                     return
+                if path == "/api/vibe/models":
+                    try:
+                        self._send_json(200, {"models": llm.openai_models()})
+                    except llm.LLMError as exc:
+                        self._send_json(502, {"error": str(exc)})
+                    return
                 if path == "/api/skills":
                     self._send_json(200, {"skills": skills.list_skills_meta()})
                     return
@@ -930,6 +936,7 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
             req = json.loads(self._drain_body() or b"{}")
             if not isinstance(req, dict):
                 raise ValueError("body must be a JSON object")
+            cfg = llm.producer_config(req)
         except ValueError as e:
             self._send_json(400, {"error": f"bad request: {e}"})
             return
@@ -950,7 +957,7 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
                                           skills=active, critic=review, references=refs,
                                           taste_text=taste_text, focus=focus, listen_report=listen_report)
         prep_ms = round((time.perf_counter() - t_prep) * 1000, 1)
-        info = llm.provider_info()
+        info = llm.provider_info(cfg)
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -964,7 +971,7 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
         t0 = time.time()
         blocks = prompt.BlockStream()
         failed = False
-        stream = llm.stream_chat(prompt.PRODUCER_PROMPT, user_prompt)
+        stream = llm.stream_chat(prompt.PRODUCER_PROMPT, user_prompt, cfg)
         try:
             self._sse("status", {"state": "thinking", "provider": info["provider"], "model": info["model"]})
             for sk in active:
